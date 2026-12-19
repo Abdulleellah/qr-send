@@ -4,8 +4,11 @@ One-time setup. In **Photos** mode the QR runs this shortcut, which saves the ph
 
 ## The easy way: add the ready-made shortcut
 
+- **When installing:** after **Install**, the setup window shows a QR for it. Scan it, open the file, tap **Add Shortcut**.
 - **From the app:** in the Send to iPhone window, under the QR, click **No shortcut on the iPhone yet? Get it**. Scan the new QR, open the file, tap **Add Shortcut**. (The Safari download page has the same link.)
-- **From GitHub:** download [`assets/Save from PC.shortcut`](assets/Save%20from%20PC.shortcut) (also attached to each release) on the iPhone and open it.
+- **From GitHub:** download [`assets/Save from PC.shortcut`](assets/Save%20from%20PC.shortcut) on the iPhone and open it.
+
+Videos over 1 GB are left out of Photos mode: the shortcut holds the whole file in memory and iOS stops it. Send those with **Browser**.
 
 The file is exported from Shortcuts and signed by Apple, so iOS accepts it. Its name must stay **Save from PC**.
 

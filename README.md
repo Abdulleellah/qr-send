@@ -12,6 +12,10 @@ Download `SendToIPhone-Setup.exe` from [Releases](../../releases) and double-cli
 - **Send to iPhone** in the Start menu (opens a file picker)
 - an entry in **Settings → Apps** to uninstall
 
+Right after a first install, the setup window shows a QR that adds the *Save from PC* shortcut to the iPhone (scan, open, **Add Shortcut**).
+
+**Updates:** the window checks this repo's latest release when it opens and shows *Update … available · Install* when there is one; there is also a *Check for updates* link.
+
 ## Use
 
 1. Select files (or a folder) → right-click → **Send to → iPhone (QR)**.
@@ -23,7 +27,7 @@ Two switches in the window:
 | | |
 |---|---|
 | **Photos** | The QR runs the *Save from PC* shortcut, which saves photos and videos straight into Photos. Add it once: click **Get it** under the QR in the app, or open [`Save from PC.shortcut`](assets/Save%20from%20PC.shortcut) on the iPhone ([details](SHORTCUT_SETUP.md)). |
-| **Browser** | The QR opens a download page in Safari (any file type: PDF, zip…). |
+| **Browser** | The QR opens a download page in Safari (any file type: PDF, zip…), in Arabic or English to match the iPhone. While a download runs, the page keeps the screen from locking. Use it for videos over 1 GB, which are too big for the shortcut. Safari saves to the folder set in *Settings → Apps → Safari → Downloads*. |
 | **Home Wi-Fi** | Fastest. The iPhone must be on the same network as the PC. |
 | **Anywhere** | Through [Tailscale](https://tailscale.com): works on mobile data or any Wi-Fi while Tailscale is on, on both devices. |
 

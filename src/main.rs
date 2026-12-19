@@ -4,6 +4,9 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod setup;
+mod update;
+
+use update::Check;
 
 use eframe::egui;
 use std::collections::hash_map::RandomState;
@@ -32,9 +35,23 @@ struct Item {
     mime: &'static str,
 }
 
+/// The iPhone shortcut holds the whole download in memory, and iOS stops it on very large
+/// files ("There was a problem running the shortcut", seen with a 2.5 GB video). Bigger
+/// files go through Browser mode, which streams to disk.
+const SHORTCUT_MAX_BYTES: u64 = 1024 * 1024 * 1024;
+
 impl Item {
-    /// Formats the Photos app accepts through "Save to Photo Album".
+    /// Formats the Photos app accepts, small enough for the shortcut.
     fn photos_ok(&self) -> bool {
+        self.photos_format() && !self.too_big()
+    }
+
+    fn too_big(&self) -> bool {
+        self.size > SHORTCUT_MAX_BYTES
+    }
+
+    /// Formats the Photos app accepts through "Save to Photo Album".
+    fn photos_format(&self) -> bool {
         matches!(
             self.mime,
             "image/jpeg" | "image/png" | "image/gif" | "image/heic" | "image/heif" | "image/webp"
@@ -174,7 +191,7 @@ fn main() {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Send to iPhone")
-            .with_inner_size([340.0, 560.0])
+            .with_inner_size([340.0, 605.0])
             .with_resizable(false)
             .with_maximize_button(false)
             .with_icon(app_icon())
@@ -326,7 +343,13 @@ fn handle(req: Request, sh: &Arc<Shared>) {
                 p.phone_seen = true;
                 p.last = Some(Instant::now());
             }
-            let resp = Response::from_string(page(sh))
+            // Safari sends the iPhone's language list; Arabic first means an Arabic page.
+            let arabic = req
+                .headers()
+                .iter()
+                .find(|h| h.field.equiv("Accept-Language"))
+                .is_some_and(|h| h.value.as_str().trim().to_ascii_lowercase().starts_with("ar"));
+            let resp = Response::from_string(page(sh, if arabic { &AR } else { &EN }))
                 .with_header(header("Content-Type", "text/html; charset=utf-8"))
                 .with_header(header("Cache-Control", "no-store"));
             let _ = req.respond(resp);
@@ -355,6 +378,17 @@ fn handle(req: Request, sh: &Arc<Shared>) {
                 .join("\n");
             let resp = Response::from_string(body)
                 .with_header(header("Content-Type", "text/plain; charset=utf-8"))
+                .with_header(header("Cache-Control", "no-store"));
+            let _ = req.respond(resp);
+        }
+        // For the page's keep-awake: "<done> <total> <active>", polled while downloads run.
+        (Some("status"), _) => {
+            let body = {
+                let p = sh.progress.lock().unwrap();
+                format!("{} {} {}", p.done.iter().filter(|d| **d).count(), p.done.len(), p.active)
+            };
+            let resp = Response::from_string(body)
+                .with_header(header("Content-Type", "text/plain"))
                 .with_header(header("Cache-Control", "no-store"));
             let _ = req.respond(resp);
         }
@@ -514,7 +548,55 @@ fn human(bytes: u64) -> String {
 }
 
 /// The page the iPhone sees after scanning.
-fn page(sh: &Shared) -> String {
+/// Text of the download page, in the iPhone's language.
+struct Lang {
+    code: &'static str,
+    dir: &'static str,
+    title: &'static str,
+    heading: &'static str,
+    files: &'static str,
+    download: &'static str,
+    /// Tips; `{shortcut}` is replaced by the shortcut's URL.
+    tips: &'static str,
+    /// Banner while the screen is kept on during a download, and once everything is in.
+    awake: &'static str,
+    finished: &'static str,
+}
+
+const AR: Lang = Lang {
+    code: "ar",
+    dir: "rtl",
+    title: "من الكمبيوتر",
+    heading: "ملفات من الكمبيوتر",
+    files: "ملف",
+    download: "تحميل",
+    tips: "• <b>الصور:</b> اضغط مطوّل على الصورة ← «إضافة إلى الصور».<br>\
+• <b>المقاطع والملفات:</b> «تحميل» يحفظها في تطبيق الملفات ← التنزيلات، ومن هناك زر المشاركة ← «حفظ الفيديو».<br>\
+• <b>تبي تنحفظ في الصور مباشرة؟</b> <a href=\"{shortcut}\" style=\"color:var(--acc)\">ثبّت اختصار Save from PC</a> مرة وحدة، وبعدها اختر Photos في الكمبيوتر.",
+    awake: "الشاشة بتبقى شغالة لين يخلص التحميل · خل الصفحة مفتوحة",
+    finished: "خلص التحميل ✓",
+};
+
+const EN: Lang = Lang {
+    code: "en",
+    dir: "ltr",
+    title: "From your PC",
+    heading: "Files from your PC",
+    files: "file(s)",
+    download: "Download",
+    tips: "• <b>Photos:</b> touch and hold a photo, then “Add to Photos”.<br>\
+• <b>Videos and files:</b> “Download” saves to the Files app, in Downloads; open it there, then Share → “Save Video”.<br>\
+• <b>Want them straight in Photos?</b> <a href=\"{shortcut}\" style=\"color:var(--acc)\">Add the Save from PC shortcut</a> once, then pick Photos on the PC.",
+    awake: "The screen stays on until the download finishes · keep this page open",
+    finished: "Download finished ✓",
+};
+
+/// A 3-second silent black video. Playing it muted and looped keeps the iPhone from locking,
+/// which would pause Safari's download. (The Wake Lock API would do it, but iOS only allows it
+/// on HTTPS pages and this page is plain HTTP on the local network.)
+const KEEP_AWAKE_MP4_B64: &str = include_str!("../assets/keepawake.b64");
+
+fn page(sh: &Shared, l: &Lang) -> String {
     let t = &sh.token;
     let mut cards = String::new();
     for (i, it) in sh.items.iter().enumerate() {
@@ -526,7 +608,8 @@ fn page(sh: &Shared) -> String {
             String::new()
         };
         cards.push_str(&format!(
-            r#"<div class="card">{preview}<div class="row"><div class="meta"><div class="name">{name}</div><div class="size">{size}</div></div><a class="btn" href="/{t}/d/{i}" download>تحميل</a></div></div>"#,
+            r#"<div class="card">{preview}<div class="row"><div class="meta"><div class="name">{name}</div><div class="size">{size}</div></div><a class="btn" href="/{t}/d/{i}" download>{download}</a></div></div>"#,
+            download = l.download,
             name = html_escape(&it.name),
             size = human(it.size),
         ));
@@ -535,10 +618,10 @@ fn page(sh: &Shared) -> String {
     let count = sh.items.len();
     format!(
         r#"<!DOCTYPE html>
-<html lang="ar" dir="rtl"><head><meta charset="utf-8">
+<html lang="{code}" dir="{dir}"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="color-scheme" content="dark light">
-<title>من الكمبيوتر</title>
+<title>{title}</title>
 <style>
 :root{{--bg:#0f1115;--card:#1a1d24;--fg:#f2f3f5;--mut:#9aa0aa;--acc:#0a84ff}}
 @media (prefers-color-scheme: light){{:root{{--bg:#f2f2f7;--card:#fff;--fg:#111;--mut:#6b7280}}}}
@@ -554,16 +637,70 @@ h1{{font-size:22px;margin:4px 0 2px}}
 .size{{color:var(--mut);font-size:13px;margin-top:2px}}
 .btn{{background:var(--acc);color:#fff;text-decoration:none;font-weight:600;padding:10px 18px;border-radius:12px;white-space:nowrap}}
 .tips{{color:var(--mut);font-size:13px;line-height:1.7;margin-top:18px}}
+#awake{{display:none;position:sticky;top:8px;z-index:9;background:var(--acc);color:#fff;font-size:14px;font-weight:600;padding:10px 14px;border-radius:12px;margin-bottom:12px}}
+#awake.done{{background:#34c759}}
+#nosleep{{position:fixed;bottom:0;left:0;width:2px;height:2px;opacity:.01;pointer-events:none}}
 </style></head><body>
-<h1>📥 ملفات من الكمبيوتر</h1>
-<div class="sub">{count} ملف · {total}</div>
+<div id="awake"></div>
+<h1>📥 {heading}</h1>
+<div class="sub">{count} {files} · {total}</div>
 {cards}
 <div class="tips">
-• <b>الصور:</b> اضغط مطوّل على الصورة ← «إضافة إلى الصور».<br>
-• <b>المقاطع والملفات:</b> «تحميل» يحفظها في تطبيق الملفات ← التنزيلات، ومن هناك زر المشاركة ← «حفظ الفيديو».<br>
-• <b>تبي تنحفظ في الصور مباشرة؟</b> <a href="/{t}/shortcut" style="color:var(--acc)">ثبّت اختصار Save from PC</a> مرة وحدة، وبعدها اختر Photos في الكمبيوتر.
+{tips}
 </div>
+<script>
+// Keep the screen on while Safari downloads: a locked iPhone pauses the download.
+(function(){{
+  var banner=document.getElementById('awake'), video=null, lock=null, timer=null, fails=0;
+  function on(){{
+    if(timer) return;
+    // HTTPS only on iOS, so usually missing here; harmless to try.
+    if('wakeLock' in navigator){{
+      navigator.wakeLock.request('screen').then(function(l){{lock=l}}).catch(function(){{}});
+    }}
+    // A playing video keeps the iPhone awake, but Safari ignores videos with `loop`
+    // (it lets the screen sleep for those), so play it plainly and rewind it before it ends.
+    // Must start inside the tap, so no await before play().
+    video=document.createElement('video');
+    video.id='nosleep'; video.muted=true;
+    video.setAttribute('muted',''); video.setAttribute('playsinline','');
+    video.setAttribute('title','Keep awake');
+    video.src='data:video/mp4;base64,{video}';
+    video.addEventListener('timeupdate',function(){{ if(video && video.currentTime>1.5) video.currentTime=0.2; }});
+    video.addEventListener('ended',function(){{ if(video){{video.currentTime=0; video.play();}} }});
+    document.body.appendChild(video);
+    var p=video.play(); if(p) p.catch(function(){{}});
+    banner.className=''; banner.textContent={awake:?}; banner.style.display='block';
+    timer=setInterval(poll,2000);
+  }}
+  function off(done){{
+    clearInterval(timer); timer=null;
+    if(lock){{lock.release().catch(function(){{}}); lock=null}}
+    if(video){{video.pause(); video.remove(); video=null}}
+    if(done){{banner.className='done'; banner.textContent={finished:?}}} else banner.style.display='none';
+  }}
+  function poll(){{
+    fetch('/{t}/status',{{cache:'no-store'}}).then(function(r){{return r.text()}}).then(function(s){{
+      fails=0; var n=s.split(' ').map(Number);
+      if(n[0]>=n[1] && n[2]===0) off(true);
+    }}).catch(function(){{
+      // The PC closes the server once everything is downloaded.
+      if(++fails>=3) off(true);
+    }});
+  }}
+  document.querySelectorAll('a.btn').forEach(function(a){{a.addEventListener('click',on)}});
+}})();
+</script>
 </body></html>"#,
+        video = KEEP_AWAKE_MP4_B64.trim(),
+        awake = l.awake,
+        finished = l.finished,
+        code = l.code,
+        dir = l.dir,
+        title = l.title,
+        heading = l.heading,
+        files = l.files,
+        tips = l.tips.replace("{shortcut}", &format!("/{t}/shortcut")),
         total = human(total),
     )
 }
@@ -651,6 +788,40 @@ struct App {
     total: u64,
     started: Instant,
     finished_at: Option<Instant>,
+    update: Arc<Mutex<Check>>,
+}
+
+/// "Check for updates" link, or the result of a check.
+fn update_row(ui: &mut egui::Ui, state: &Arc<Mutex<Check>>) {
+    let now = state.lock().unwrap().clone();
+    let small = |s: &str| egui::RichText::new(s).small();
+    match now {
+        Check::Idle => {
+            if ui.link(small("Check for updates")).clicked() {
+                update::check(state.clone(), false);
+            }
+        }
+        Check::Checking => {
+            ui.label(small("Checking for updates…").weak());
+        }
+        Check::UpToDate => {
+            ui.label(small(&format!("Up to date · v{}", env!("CARGO_PKG_VERSION"))).weak());
+        }
+        Check::Available(tag) => {
+            let text = small(&format!("Update {tag} available · Install")).color(egui::Color32::from_rgb(255, 159, 10));
+            if ui.link(text).clicked() {
+                update::install(state.clone(), tag);
+            }
+        }
+        Check::Downloading => {
+            ui.label(small("Downloading update…").weak());
+        }
+        Check::Failed(e) => {
+            if ui.link(small(&format!("{e} · Try again"))).clicked() {
+                update::check(state.clone(), false);
+            }
+        }
+    }
 }
 
 impl App {
@@ -674,7 +845,10 @@ impl App {
             shared,
             started: Instant::now(),
             finished_at: None,
+            update: Arc::new(Mutex::new(Check::Idle)),
         };
+        // Quiet check: only says something when a newer version exists.
+        update::check(app.update.clone(), true);
         app.qr = Qr::new(&app.qr_text());
         app
     }
@@ -802,11 +976,18 @@ impl eframe::App for App {
                 if self.shared.tailscale.is_none() {
                     ui.label(egui::RichText::new("Anywhere: Tailscale is not running on this PC").weak().small());
                 }
-                if self.mode == Mode::Photos && self.photos_count < count {
-                    let other = count - self.photos_count;
+                let orange = egui::Color32::from_rgb(255, 159, 10);
+                let big = self.shared.items.iter().filter(|i| i.photos_format() && i.too_big()).count();
+                if big > 0 && (self.mode == Mode::Photos || self.photos_count == 0) {
+                    let what = if big == 1 { "This video is".to_string() } else { format!("{big} videos are") };
+                    ui.label(egui::RichText::new(format!("{what} over 1 GB, too big for the shortcut:")).color(orange).small());
+                    ui.label(egui::RichText::new("use Browser, then save it from Files").color(orange).small());
+                }
+                let other = count - self.photos_count - big;
+                if self.mode == Mode::Photos && other > 0 {
                     ui.label(
                         egui::RichText::new(format!("{other} other file(s) are not photos/videos: use Browser"))
-                            .color(egui::Color32::from_rgb(255, 159, 10))
+                            .color(orange)
                             .small(),
                     );
                 }
@@ -848,6 +1029,8 @@ impl eframe::App for App {
                         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                     }
                 });
+                ui.add_space(4.0);
+                update_row(ui, &self.update);
             });
         });
     }
@@ -865,10 +1048,12 @@ struct InstallerApp {
     state: SetupState,
     update: bool,
     icon: Option<egui::TextureHandle>,
+    /// After installing: the QR that adds the "Save from PC" shortcut on the iPhone, from GitHub.
+    shortcut: Option<Qr>,
 }
 
 fn run_installer() {
-    let app = InstallerApp { state: SetupState::Ready, update: setup::is_installed(), icon: None };
+    let app = InstallerApp { state: SetupState::Ready, update: setup::is_installed(), icon: None, shortcut: None };
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(format!("{} Setup", setup::APP_NAME))
@@ -880,6 +1065,13 @@ fn run_installer() {
         ..Default::default()
     };
     let _ = eframe::run_native("Send to iPhone Setup", options, Box::new(move |_cc| Ok(Box::new(app))));
+}
+
+impl InstallerApp {
+    fn show_shortcut(&mut self, ctx: &egui::Context) {
+        self.shortcut = Some(Qr::new(&update::shortcut_url()));
+        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(380.0, 600.0)));
+    }
 }
 
 impl eframe::App for InstallerApp {
@@ -919,9 +1111,24 @@ impl eframe::App for InstallerApp {
                                 .size(17.0),
                         );
                         ui.add_space(4.0);
-                        ui.label("Right-click files > Show more options >");
-                        ui.label("Send to > iPhone (QR)");
-                        ui.label(egui::RichText::new("Also in the Start menu: Send to iPhone").weak().small());
+                        if let Some(qr) = &self.shortcut {
+                            ui.label(egui::RichText::new("Now add the shortcut to your iPhone").strong());
+                            ui.add_space(6.0);
+                            qr.draw(ui, 210.0);
+                            ui.add_space(4.0);
+                            ui.label("Scan with the iPhone camera,");
+                            ui.label("open the file, then tap Add Shortcut");
+                            ui.label(egui::RichText::new("One time only · saves sent photos to Photos").weak().small());
+                            ui.add_space(8.0);
+                            ui.label(egui::RichText::new("Then: right-click files > Send to > iPhone (QR)").weak().small());
+                        } else {
+                            ui.label("Right-click files > Show more options >");
+                            ui.label("Send to > iPhone (QR)");
+                            ui.label(egui::RichText::new("Also in the Start menu: Send to iPhone").weak().small());
+                            if ui.link(egui::RichText::new("Add the iPhone shortcut").small()).clicked() {
+                                self.show_shortcut(&ctx);
+                            }
+                        }
                         ui.add_space(8.0);
                         if ui.add_sized([140.0, 30.0], egui::Button::new("Close")).clicked() {
                             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -938,6 +1145,10 @@ impl eframe::App for InstallerApp {
                         Ok(()) => SetupState::Done,
                         Err(e) => SetupState::Failed(e),
                     };
+                    // First install: go straight on to the iPhone shortcut.
+                    if matches!(self.state, SetupState::Done) && !self.update {
+                        self.show_shortcut(&ctx);
+                    }
                 }
             });
         });
