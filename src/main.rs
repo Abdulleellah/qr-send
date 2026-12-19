@@ -76,6 +76,34 @@ impl Shared {
     }
 }
 
+/// Adds Segoe UI after egui's own fonts so Arabic (and other) letters have glyphs.
+fn add_system_font(ctx: &egui::Context) {
+    let Ok(bytes) = std::fs::read(r"C:\Windows\Fonts\segoeui.ttf") else {
+        return;
+    };
+    let mut fonts = egui::FontDefinitions::default();
+    fonts.font_data.insert("segoe".into(), Arc::new(egui::FontData::from_owned(bytes)));
+    for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+        fonts.families.entry(family).or_default().push("segoe".into());
+    }
+    ctx.set_fonts(fonts);
+}
+
+/// egui lays text out left to right and does not join Arabic letters: join them into their
+/// presentation forms and put the line in visual order.
+fn display(s: &str) -> String {
+    if !s.chars().any(|c| ('\u{0590}'..='\u{08FF}').contains(&c)) {
+        return s.to_string();
+    }
+    let shaped = ar_reshaper::reshape_line(s);
+    // Left-to-right base, like Explorer shows file names: "صورة.jpg" keeps ".jpg" on the right.
+    let info = unicode_bidi::BidiInfo::new(&shaped, Some(unicode_bidi::Level::ltr()));
+    match info.paragraphs.first() {
+        Some(para) => info.reorder_line(para, para.range.clone()).into_owned(),
+        None => shaped,
+    }
+}
+
 fn app_icon() -> egui::IconData {
     egui::IconData { rgba: include_bytes!("../assets/icon64.rgba").to_vec(), width: 64, height: 64 }
 }
@@ -146,7 +174,7 @@ fn main() {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Send to iPhone")
-            .with_inner_size([340.0, 540.0])
+            .with_inner_size([340.0, 560.0])
             .with_resizable(false)
             .with_maximize_button(false)
             .with_icon(app_icon())
@@ -154,7 +182,14 @@ fn main() {
         centered: true,
         ..Default::default()
     };
-    let _ = eframe::run_native("Send to iPhone", options, Box::new(move |_cc| Ok(Box::new(app))));
+    let _ = eframe::run_native(
+        "Send to iPhone",
+        options,
+        Box::new(move |cc| {
+            add_system_font(&cc.egui_ctx);
+            Ok(Box::new(app))
+        }),
+    );
 }
 
 // ---------------------------------------------------------------- input
@@ -321,6 +356,19 @@ fn handle(req: Request, sh: &Arc<Shared>) {
             let resp = Response::from_string(body)
                 .with_header(header("Content-Type", "text/plain; charset=utf-8"))
                 .with_header(header("Cache-Control", "no-store"));
+            let _ = req.respond(resp);
+        }
+        (Some("shortcut"), _) => {
+            sh.touch();
+            let resp = Response::from_data(SHORTCUT_FILE)
+                .with_header(header("Content-Type", "application/octet-stream"))
+                .with_header(header(
+                    "Content-Disposition",
+                    &format!(
+                        "attachment; filename=\"{SHORTCUT_NAME}.shortcut\"; filename*=UTF-8''{}.shortcut",
+                        percent_encode(SHORTCUT_NAME)
+                    ),
+                ));
             let _ = req.respond(resp);
         }
         (Some("d"), Some(i)) => serve(req, sh, i, true),
@@ -512,7 +560,8 @@ h1{{font-size:22px;margin:4px 0 2px}}
 {cards}
 <div class="tips">
 • <b>الصور:</b> اضغط مطوّل على الصورة ← «إضافة إلى الصور».<br>
-• <b>المقاطع والملفات:</b> «تحميل» يحفظها في تطبيق الملفات ← التنزيلات، ومن هناك زر المشاركة ← «حفظ الفيديو».
+• <b>المقاطع والملفات:</b> «تحميل» يحفظها في تطبيق الملفات ← التنزيلات، ومن هناك زر المشاركة ← «حفظ الفيديو».<br>
+• <b>تبي تنحفظ في الصور مباشرة؟</b> <a href="/{t}/shortcut" style="color:var(--acc)">ثبّت اختصار Save from PC</a> مرة وحدة، وبعدها اختر Photos في الكمبيوتر.
 </div>
 </body></html>"#,
         total = human(total),
@@ -527,7 +576,12 @@ enum Mode {
     Photos,
     /// QR opens the download page in Safari.
     Browser,
+    /// QR downloads the "Save from PC" shortcut itself, to add it on the iPhone (once).
+    GetShortcut,
 }
+
+/// The iPhone shortcut, exported from Shortcuts (signed by Apple, shareable with anyone).
+const SHORTCUT_FILE: &[u8] = include_bytes!("../assets/Save from PC.shortcut");
 
 struct Qr {
     width: usize,
@@ -640,6 +694,7 @@ impl App {
     fn qr_text(&self) -> String {
         match self.mode {
             Mode::Browser => self.page_url(),
+            Mode::GetShortcut => format!("{}/shortcut", self.shared.base(self.ip())),
             Mode::Photos => format!(
                 "shortcuts://run-shortcut?name={}&input=text&text={}",
                 percent_encode(SHORTCUT_NAME),
@@ -723,8 +778,22 @@ impl eframe::App for App {
                 let hint = match self.mode {
                     Mode::Photos => format!("Runs the “{SHORTCUT_NAME}” shortcut, saves to Photos"),
                     Mode::Browser => "Opens a download page in Safari".to_string(),
+                    Mode::GetShortcut => "Scan, open the file, then tap Add Shortcut (one time)".to_string(),
                 };
                 ui.label(egui::RichText::new(hint).weak().small());
+                match self.mode {
+                    Mode::Photos => {
+                        if ui.link(egui::RichText::new("No shortcut on the iPhone yet? Get it").small()).clicked() {
+                            self.mode = Mode::GetShortcut;
+                        }
+                    }
+                    Mode::GetShortcut => {
+                        if ui.link(egui::RichText::new("Back to sending").small()).clicked() {
+                            self.mode = if self.photos_count > 0 { Mode::Photos } else { Mode::Browser };
+                        }
+                    }
+                    Mode::Browser => {}
+                }
                 let net_hint = match self.net {
                     Net::Wifi => "iPhone on the same Wi-Fi as this PC",
                     Net::Anywhere => "Any network · Tailscale on, on the iPhone",
@@ -744,7 +813,7 @@ impl eframe::App for App {
                 ui.add_space(8.0);
 
                 let title = if count == 1 {
-                    self.shared.items[0].name.clone()
+                    display(&self.shared.items[0].name)
                 } else {
                     format!("{count} files")
                 };

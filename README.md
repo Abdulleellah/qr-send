@@ -22,7 +22,7 @@ Two switches in the window:
 
 | | |
 |---|---|
-| **Photos** | The QR runs the *Save from PC* shortcut, which saves photos and videos straight into Photos. Set it up once: [SHORTCUT_SETUP.md](SHORTCUT_SETUP.md). |
+| **Photos** | The QR runs the *Save from PC* shortcut, which saves photos and videos straight into Photos. Add it once: click **Get it** under the QR in the app, or open [`Save from PC.shortcut`](assets/Save%20from%20PC.shortcut) on the iPhone ([details](SHORTCUT_SETUP.md)). |
 | **Browser** | The QR opens a download page in Safari (any file type: PDF, zip…). |
 | **Home Wi-Fi** | Fastest. The iPhone must be on the same network as the PC. |
 | **Anywhere** | Through [Tailscale](https://tailscale.com): works on mobile data or any Wi-Fi while Tailscale is on, on both devices. |
@@ -46,4 +46,4 @@ The exe is its own installer: run with no files from outside `%LOCALAPPDATA%\Pro
 
 ### بالعربي
 
-أداة ترسل الصور والمقاطع والملفات من الكمبيوتر للآيفون بـ QR. نزّل `SendToIPhone-Setup.exe` من Releases وثبّته، بعدها كلك يمين على الملفات ← Send to ← iPhone (QR) وصوّر الكود بالكاميرا. وضع **Photos** يحفظ في الصور مباشرة عن طريق اختصار (خطواته في SHORTCUT_SETUP.md)، ووضع **Anywhere** يشتغل من أي نت عن طريق Tailscale.
+أداة ترسل الصور والمقاطع والملفات من الكمبيوتر للآيفون بـ QR. نزّل `SendToIPhone-Setup.exe` من Releases وثبّته، بعدها كلك يمين على الملفات ← Send to ← iPhone (QR) وصوّر الكود بالكاميرا. وضع **Photos** يحفظ في الصور مباشرة عن طريق اختصار «Save from PC»: تثبّته من زر **Get it** تحت الـ QR في البرنامج، أو تفتح ملف `Save from PC.shortcut` على الآيفون، ووضع **Anywhere** يشتغل من أي نت عن طريق Tailscale.
