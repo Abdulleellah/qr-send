@@ -1,21 +1,28 @@
 // qr-send: right-click files -> "Send to iPhone" -> scan the QR -> download on the phone.
 // Serves the chosen files over the local network from a tiny HTTP server, behind a
 // random token in the URL, and closes itself once everything has been downloaded.
+// The other way round, a page on the phone sends photos and files to this PC.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod page;
+mod paste;
+mod receive;
 mod setup;
+mod theme;
+mod thumb;
+mod tray;
+mod ui;
 mod update;
-
-use update::Check;
 
 use eframe::egui;
 use std::collections::hash_map::RandomState;
 use std::fs::File;
 use std::hash::{BuildHasher, Hasher};
 use std::io::{self, Read, Seek, SeekFrom};
-use std::net::{IpAddr, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, TcpStream, UdpSocket};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
@@ -27,12 +34,20 @@ const CLOSE_AFTER_DONE: Duration = Duration::from_millis(2500);
 
 /// Name of the iPhone shortcut the QR code runs in Photos mode.
 const SHORTCUT_NAME: &str = "Save from PC";
+/// The iPhone shortcut, exported from Shortcuts (signed by Apple, shareable with anyone).
+const SHORTCUT_FILE: &[u8] = include_bytes!("../assets/Save from PC.shortcut");
 
 struct Item {
     name: String,
     path: PathBuf,
     size: u64,
     mime: &'static str,
+    /// Text to copy on the phone instead of a file; `name` is then its first line.
+    text: Option<String>,
+    /// Where `text` leads, when it is nothing but a web address.
+    link: Option<String>,
+    /// Small preview, filled in by a background thread.
+    thumb: OnceLock<Option<egui::ColorImage>>,
 }
 
 /// The iPhone shortcut holds the whole download in memory, and iOS stops it on very large
@@ -41,6 +56,22 @@ struct Item {
 const SHORTCUT_MAX_BYTES: u64 = 1024 * 1024 * 1024;
 
 impl Item {
+    fn text(text: &str) -> Option<Item> {
+        // No \r (the page would show them as blank lines) and no other control characters.
+        let text: String =
+            text.replace("\r\n", "\n").chars().filter(|c| !c.is_control() || matches!(c, '\n' | '\t')).collect();
+        let first = text.lines().map(str::trim).find(|l| !l.is_empty())?;
+        Some(Item {
+            name: first.chars().take(80).collect(),
+            path: PathBuf::new(),
+            size: text.len() as u64,
+            mime: "text/plain; charset=utf-8",
+            link: as_link(&text),
+            text: Some(text),
+            thumb: OnceLock::new(),
+        })
+    }
+
     /// Formats the Photos app accepts, small enough for the shortcut.
     fn photos_ok(&self) -> bool {
         self.photos_format() && !self.too_big()
@@ -60,19 +91,62 @@ impl Item {
     }
 }
 
+/// The address, when the text is nothing but one web link.
+fn as_link(text: &str) -> Option<String> {
+    let t = text.trim();
+    let lower = t.to_ascii_lowercase();
+    let url = if lower.starts_with("http://") || lower.starts_with("https://") {
+        t.to_string()
+    } else if lower.starts_with("www.") {
+        format!("https://{t}")
+    } else {
+        return None;
+    };
+    let host = url.split("//").nth(1)?.split(['/', '?', '#']).next()?;
+    (!host.is_empty() && !t.contains(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '"'))).then_some(url)
+}
+
+/// Where one file stands.
+#[derive(Default, Clone, Copy)]
+struct FileState {
+    /// Furthest byte that has gone out to the phone.
+    sent: u64,
+    done: bool,
+    /// Taken off the list in the window.
+    removed: bool,
+}
+
 #[derive(Default)]
 struct Progress {
-    done: Vec<bool>,
+    files: Vec<FileState>,
     active: usize,
+    /// All file bytes sent so far, for the speed display.
     sent: u64,
     last: Option<Instant>,
+    /// Last time a download (not a preview) moved.
+    last_byte: Option<Instant>,
     phone_seen: bool,
+    /// The phone last asked through the shortcut, which only takes photos and videos.
+    via_shortcut: bool,
+
+    // The other direction.
+    incoming: Vec<receive::Incoming>,
+    /// All bytes received so far, for the speed display.
+    received: u64,
+    last_received: Option<Instant>,
+    /// Bytes of the files that come after the one being sent, as the phone reports them.
+    phone_left: u64,
 }
 
 struct Shared {
-    items: Vec<Item>,
+    /// Only grows: a file's index is its id in the URLs, so removing just marks it.
+    items: RwLock<Vec<Arc<Item>>>,
     token: String,
-    port: u16,
+    /// Set while the server runs, 0 otherwise.
+    port: AtomicU16,
+    server: Mutex<Option<Arc<Server>>>,
+    /// Whether the window is open for files from the phone.
+    receiving: AtomicBool,
     /// Home network address (None when the PC has no LAN route).
     lan: Option<IpAddr>,
     /// Tailscale address, reachable from the iPhone on any network while Tailscale is on.
@@ -83,41 +157,131 @@ struct Shared {
 impl Shared {
     /// e.g. http://192.168.1.2:12345/<token>
     fn base(&self, ip: IpAddr) -> String {
-        format!("http://{ip}:{}/{}", self.port, self.token)
+        format!("http://{ip}:{}/{}", self.port.load(Ordering::Relaxed), self.token)
     }
 }
 
 impl Shared {
+    fn new(lan: Option<IpAddr>, tailscale: Option<IpAddr>) -> Shared {
+        Shared {
+            progress: Mutex::new(Progress::default()),
+            items: RwLock::new(Vec::new()),
+            token: random_token(),
+            port: AtomicU16::new(0),
+            server: Mutex::new(None),
+            receiving: AtomicBool::new(false),
+            lan,
+            tailscale,
+        }
+    }
+
+    fn running(&self) -> bool {
+        self.port.load(Ordering::Relaxed) != 0
+    }
+
+    /// Starts or stops the server: it only runs while there is something to send or receive.
+    /// Each start gets a new port, so a page left open from before cannot end up on a
+    /// connection that nobody answers any more.
+    fn set_running(self: &Arc<Self>, on: bool) -> Result<(), String> {
+        let mut slot = self.server.lock().unwrap();
+        if on == slot.is_some() {
+            return Ok(());
+        }
+        if let Some(server) = slot.take() {
+            self.port.store(0, Ordering::Relaxed);
+            server.unblock();
+            return Ok(());
+        }
+        let server = Arc::new(Server::http("0.0.0.0:0").map_err(|e| e.to_string())?);
+        let port = server.server_addr().to_ip().map(|a| a.port()).ok_or("no port")?;
+        *slot = Some(server.clone());
+        self.port.store(port, Ordering::Relaxed);
+        let shared = self.clone();
+        thread::spawn(move || {
+            // One thread per request: a phone that drops off the network mid-transfer leaves its
+            // thread waiting, which must not use up a fixed set of them.
+            while let Ok(req) = server.recv() {
+                let shared = shared.clone();
+                thread::spawn(move || handle(req, &shared));
+            }
+            // tiny_http closes its socket after one more connection once `Server` is dropped. The
+            // one it makes itself goes to 0.0.0.0, which Windows refuses.
+            while Arc::strong_count(&server) > 1 {
+                thread::sleep(Duration::from_millis(5));
+            }
+            drop(server);
+            let _ = TcpStream::connect((Ipv4Addr::LOCALHOST, port));
+        });
+        // Only visible when started from a terminal with redirected output; handy for testing.
+        for ip in [self.lan, self.tailscale].into_iter().flatten() {
+            eprintln!("{}/", self.base(ip));
+        }
+        Ok(())
+    }
+
     fn touch(&self) {
         self.progress.lock().unwrap().last = Some(Instant::now());
     }
-}
 
-/// Adds Segoe UI after egui's own fonts so Arabic (and other) letters have glyphs.
-fn add_system_font(ctx: &egui::Context) {
-    let Ok(bytes) = std::fs::read(r"C:\Windows\Fonts\segoeui.ttf") else {
-        return;
-    };
-    let mut fonts = egui::FontDefinitions::default();
-    fonts.font_data.insert("segoe".into(), Arc::new(egui::FontData::from_owned(bytes)));
-    for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
-        fonts.families.entry(family).or_default().push("segoe".into());
+    /// The files still on the list, with their ids and progress.
+    fn live(&self) -> Vec<(usize, Arc<Item>, FileState)> {
+        let items = self.items.read().unwrap();
+        let p = self.progress.lock().unwrap();
+        items
+            .iter()
+            .zip(&p.files)
+            .enumerate()
+            .filter(|(_, (_, f))| !f.removed)
+            .map(|(i, (it, f))| (i, it.clone(), *f))
+            .collect()
     }
-    ctx.set_fonts(fonts);
-}
 
-/// egui lays text out left to right and does not join Arabic letters: join them into their
-/// presentation forms and put the line in visual order.
-fn display(s: &str) -> String {
-    if !s.chars().any(|c| ('\u{0590}'..='\u{08FF}').contains(&c)) {
-        return s.to_string();
+    /// The file with this id, unless it was removed.
+    fn item(&self, i: usize) -> Option<Arc<Item>> {
+        let item = self.items.read().unwrap().get(i).cloned()?;
+        (!self.progress.lock().unwrap().files[i].removed).then_some(item)
     }
-    let shaped = ar_reshaper::reshape_line(s);
-    // Left-to-right base, like Explorer shows file names: "صورة.jpg" keeps ".jpg" on the right.
-    let info = unicode_bidi::BidiInfo::new(&shaped, Some(unicode_bidi::Level::ltr()));
-    match info.paragraphs.first() {
-        Some(para) => info.reorder_line(para, para.range.clone()).into_owned(),
-        None => shaped,
+
+    /// Adds files (and the files directly inside folders), skipping ones already listed.
+    fn add(&self, paths: Vec<PathBuf>) {
+        let have: Vec<PathBuf> = self.live().iter().map(|(_, it, _)| it.path.clone()).collect();
+        let new: Vec<Arc<Item>> = load_items(paths)
+            .into_iter()
+            .filter(|it| !have.contains(&it.path))
+            .map(Arc::new)
+            .collect();
+        self.append(new.clone());
+        thumb::load_in_background(new);
+    }
+
+    /// Adds text, or a link, to copy or open on the phone.
+    fn add_text(&self, text: &str) {
+        let known = self.live().iter().any(|(_, it, f)| !f.done && it.text.as_deref() == Some(text));
+        if !known && let Some(item) = Item::text(text) {
+            self.append(vec![Arc::new(item)]);
+        }
+    }
+
+    fn append(&self, new: Vec<Arc<Item>>) {
+        if new.is_empty() {
+            return;
+        }
+        {
+            let mut items = self.items.write().unwrap();
+            let mut p = self.progress.lock().unwrap();
+            p.files.resize(items.len() + new.len(), FileState::default());
+            items.extend(new);
+            p.last = Some(Instant::now());
+            // Nothing moving: bring the QR back so the phone can fetch the new files.
+            p.last_byte = None;
+        }
+    }
+
+    fn remove(&self, i: usize) {
+        let mut p = self.progress.lock().unwrap();
+        if let Some(f) = p.files.get_mut(i) {
+            f.removed = true;
+        }
     }
 }
 
@@ -125,22 +289,27 @@ fn app_icon() -> egui::IconData {
     egui::IconData { rgba: include_bytes!("../assets/icon64.rgba").to_vec(), width: 64, height: 64 }
 }
 
+/// How the window opens.
+#[derive(Default)]
+struct Start {
+    paths: Vec<PathBuf>,
+    receive: bool,
+}
+
 fn main() {
     let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
-    if args.first().is_some_and(|a| a == "--uninstall") {
-        setup::uninstall(args.iter().any(|a| a == "--quiet"));
-        return;
-    }
-    // Double-clicked outside the install folder: this copy is the installer.
-    if args.is_empty() && !setup::running_installed() {
-        run_installer();
-        return;
-    }
-
-    let items = collect_items();
-    if items.is_empty() {
-        return;
-    }
+    let flag = args.first().and_then(|a| a.to_str()).unwrap_or("");
+    let start = match flag {
+        "--uninstall" => return setup::uninstall(args.iter().any(|a| a == "--quiet")),
+        // The icon next to the clock: its own small process, which only opens windows.
+        "--tray" => return tray::run(),
+        "--open" => Start::default(),
+        "--receive" => Start { receive: true, ..Start::default() },
+        "--stdin" => Start { paths: tray::read_paths(), ..Start::default() },
+        // Double-clicked outside the install folder: this copy is the installer.
+        "" if args.is_empty() && !setup::running_installed() => return run_installer(),
+        _ => Start { paths: args.into_iter().map(PathBuf::from).collect(), ..Start::default() },
+    };
 
     let tailscale = tailscale_ip();
     // If Tailscale is the default route (exit node), the "LAN" address is the Tailscale one.
@@ -150,98 +319,37 @@ fn main() {
         return;
     }
 
-    let server = match Server::http("0.0.0.0:0") {
-        Ok(s) => Arc::new(s),
-        Err(e) => {
-            error_box(&format!("Could not start the local server: {e}"));
-            return;
-        }
-    };
-    let port = server.server_addr().to_ip().map(|a| a.port()).unwrap_or(0);
-
-    let shared = Arc::new(Shared {
-        progress: Mutex::new(Progress {
-            done: vec![false; items.len()],
-            ..Default::default()
-        }),
-        items,
-        token: random_token(),
-        port,
-        lan,
-        tailscale,
-    });
-
-    // A few workers: Safari opens parallel connections for previews and video seeking.
-    for _ in 0..6 {
-        let server = server.clone();
-        let shared = shared.clone();
-        thread::spawn(move || {
-            while let Ok(req) = server.recv() {
-                handle(req, &shared);
-            }
-        });
-    }
-
-    // Only visible when started from a terminal with redirected output; handy for testing.
-    for ip in [shared.lan, shared.tailscale].into_iter().flatten() {
-        eprintln!("{}/", shared.base(ip));
-    }
-    let app = App::new(shared);
-
-    let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("Send to iPhone")
-            .with_inner_size([340.0, 605.0])
-            .with_resizable(false)
-            .with_maximize_button(false)
-            .with_icon(app_icon())
-            .with_always_on_top(),
-        centered: true,
-        ..Default::default()
-    };
-    let _ = eframe::run_native(
-        "Send to iPhone",
-        options,
-        Box::new(move |cc| {
-            add_system_font(&cc.egui_ctx);
-            Ok(Box::new(app))
-        }),
-    );
+    let shared = Arc::new(Shared::new(lan, tailscale));
+    shared.add(start.paths);
+    ui::run(shared.clone(), start.receive);
+    receive::discard_unfinished(&shared);
+    paste::discard_images();
 }
 
 // ---------------------------------------------------------------- input
 
-fn collect_items() -> Vec<Item> {
-    let mut paths: Vec<PathBuf> = Vec::new();
-    for arg in std::env::args_os().skip(1) {
-        let p = PathBuf::from(arg);
+fn load_items(paths: Vec<PathBuf>) -> Vec<Item> {
+    let mut files: Vec<PathBuf> = Vec::new();
+    for p in paths {
         if p.is_dir() {
             // A folder sends the files directly inside it.
             if let Ok(rd) = std::fs::read_dir(&p) {
                 let mut inner: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| p.is_file()).collect();
                 inner.sort();
-                paths.extend(inner);
+                files.extend(inner);
             }
         } else if p.is_file() {
-            paths.push(p);
+            files.push(p);
         }
     }
 
-    if paths.is_empty() {
-        // Started without files (double-clicked): let the user pick.
-        paths = rfd::FileDialog::new()
-            .set_title("Choose files to send to iPhone")
-            .pick_files()
-            .unwrap_or_default();
-    }
-
-    paths
+    files
         .into_iter()
         .filter_map(|path| {
+            let path = std::path::absolute(&path).unwrap_or(path);
             let size = std::fs::metadata(&path).ok()?.len();
-            let name = path.file_name()?.to_string_lossy().into_owned();
-            let mime = mime_for(&path);
-            Some(Item { name, path, size, mime })
+            path.file_name()?;
+            Some(Item::file(path, size))
         })
         .collect()
 }
@@ -328,9 +436,32 @@ fn not_found(req: Request) {
     let _ = req.respond(Response::from_string("Not found").with_status_code(404));
 }
 
+/// Safari sends the iPhone's language list; Arabic first means an Arabic page.
+fn language(req: &Request) -> &'static page::Lang {
+    let arabic = req
+        .headers()
+        .iter()
+        .find(|h| h.field.equiv("Accept-Language"))
+        .is_some_and(|h| h.value.as_str().trim().to_ascii_lowercase().starts_with("ar"));
+    if arabic { &page::AR } else { &page::EN }
+}
+
+fn respond_page(req: Request, html: String) {
+    let resp = Response::from_string(html)
+        .with_header(header("Content-Type", "text/html; charset=utf-8"))
+        .with_header(header("Cache-Control", "no-store"));
+    let _ = req.respond(resp);
+}
+
 fn handle(req: Request, sh: &Arc<Shared>) {
+    // tiny_http reads what is left of a body into one buffer of that size when a request is
+    // dropped, so a huge announced size could take the app down. The page never sends one.
+    if req.body_length().is_some_and(|n| n > receive::MAX_PIECE) {
+        std::mem::forget(req);
+        return;
+    }
     let url = req.url().to_string();
-    let path = url.split('?').next().unwrap_or("");
+    let (path, query) = url.split_once('?').unwrap_or((&url, ""));
     let mut parts = path.trim_start_matches('/').split('/');
 
     if parts.next() != Some(sh.token.as_str()) {
@@ -341,24 +472,54 @@ fn handle(req: Request, sh: &Arc<Shared>) {
             {
                 let mut p = sh.progress.lock().unwrap();
                 p.phone_seen = true;
+                p.via_shortcut = false;
                 p.last = Some(Instant::now());
             }
-            // Safari sends the iPhone's language list; Arabic first means an Arabic page.
-            let arabic = req
-                .headers()
-                .iter()
-                .find(|h| h.field.equiv("Accept-Language"))
-                .is_some_and(|h| h.value.as_str().trim().to_ascii_lowercase().starts_with("ar"));
-            let resp = Response::from_string(page(sh, if arabic { &AR } else { &EN }))
-                .with_header(header("Content-Type", "text/html; charset=utf-8"))
+            let html = page::download(sh, language(&req));
+            respond_page(req, html);
+        }
+        // The QR of a single link: straight to where it leads.
+        (Some("go"), Some(i)) => {
+            let found = i.parse().ok().and_then(|i| Some((i, sh.item(i)?.link.clone()?)));
+            let Some((i, link)) = found else {
+                return not_found(req);
+            };
+            let real = *req.method() == Method::Get;
+            let resp = Response::empty(302)
+                .with_header(header("Location", &ascii_url(&link)))
                 .with_header(header("Cache-Control", "no-store"));
-            let _ = req.respond(resp);
+            if req.respond(resp).is_ok() && real {
+                text_received(sh, i);
+            }
+        }
+        // The page says a text was copied or a link opened.
+        (Some("got"), Some(i)) if *req.method() == Method::Post => {
+            let Some(i) = i.parse().ok().filter(|i| sh.item(*i).is_some_and(|it| it.text.is_some())) else {
+                return not_found(req);
+            };
+            text_received(sh, i);
+            let _ = req.respond(Response::empty(204));
+        }
+        // From the phone to this PC, only while the window is open for it.
+        (Some("r"), _) if sh.receiving.load(Ordering::Relaxed) => {
+            sh.touch();
+            sh.progress.lock().unwrap().phone_seen = true;
+            let html = page::send(sh, language(&req));
+            respond_page(req, html);
+        }
+        (Some("up"), _) if *req.method() == Method::Post => {
+            if sh.receiving.load(Ordering::Relaxed) {
+                receive::upload(req, sh, query);
+            } else {
+                let _ = req.respond(Response::from_string("closed").with_status_code(403));
+            }
         }
         // For the iPhone shortcut: one download URL per line, photos and videos only.
         (Some("list"), _) => {
             {
                 let mut p = sh.progress.lock().unwrap();
                 p.phone_seen = true;
+                p.via_shortcut = true;
                 p.last = Some(Instant::now());
             }
             // Answer with the same address the phone reached us on (home Wi-Fi or Tailscale).
@@ -367,13 +528,16 @@ fn handle(req: Request, sh: &Arc<Shared>) {
                 .iter()
                 .find(|h| h.field.equiv("Host"))
                 .map(|h| h.value.as_str().to_string())
-                .unwrap_or_else(|| format!("127.0.0.1:{}", sh.port));
-            let body = sh
-                .items
+                .unwrap_or_else(|| format!("127.0.0.1:{}", sh.port.load(Ordering::Relaxed)));
+            let mut photos = sh.live();
+            photos.retain(|(_, it, _)| it.photos_ok());
+            // A second scan only gets what is still missing, so Photos has no duplicates.
+            if photos.iter().any(|(_, _, f)| !f.done) {
+                photos.retain(|(_, _, f)| !f.done);
+            }
+            let body = photos
                 .iter()
-                .enumerate()
-                .filter(|(_, it)| it.photos_ok())
-                .map(|(i, _)| format!("http://{host}/{}/d/{i}", sh.token))
+                .map(|(i, _, _)| format!("http://{host}/{}/d/{i}", sh.token))
                 .collect::<Vec<_>>()
                 .join("\n");
             let resp = Response::from_string(body)
@@ -381,12 +545,13 @@ fn handle(req: Request, sh: &Arc<Shared>) {
                 .with_header(header("Cache-Control", "no-store"));
             let _ = req.respond(resp);
         }
-        // For the page's keep-awake: "<done> <total> <active>", polled while downloads run.
+        // For the page: "<done> <total> <active> <begun but not finished>", polled during downloads.
         (Some("status"), _) => {
-            let body = {
-                let p = sh.progress.lock().unwrap();
-                format!("{} {} {}", p.done.iter().filter(|d| **d).count(), p.done.len(), p.active)
-            };
+            let mut live = sh.live();
+            live.retain(|(_, it, _)| it.text.is_none());
+            let done = live.iter().filter(|(_, _, f)| f.done).count();
+            let begun = live.iter().filter(|(_, _, f)| !f.done && f.sent > 0).count();
+            let body = format!("{done} {} {} {begun}", live.len(), sh.progress.lock().unwrap().active);
             let resp = Response::from_string(body)
                 .with_header(header("Content-Type", "text/plain"))
                 .with_header(header("Cache-Control", "no-store"));
@@ -411,26 +576,58 @@ fn handle(req: Request, sh: &Arc<Shared>) {
     }
 }
 
+fn text_received(sh: &Shared, i: usize) {
+    let Some(size) = sh.item(i).map(|it| it.size) else { return };
+    let mut p = sh.progress.lock().unwrap();
+    p.phone_seen = true;
+    p.via_shortcut = false;
+    p.last = Some(Instant::now());
+    p.files[i].done = true;
+    p.files[i].sent = size;
+}
+
 /// Counts bytes as they go out so the window can show progress.
 struct Counting {
     inner: io::Take<File>,
     shared: Arc<Shared>,
+    idx: usize,
+    /// Offset in the file of the next byte.
+    pos: u64,
+    /// A download, as opposed to a preview on the page.
+    track: bool,
+    /// Starts within what already went out, so it moves the file's progress.
+    joined: bool,
+    /// `pos`, for `serve` to see after the response is over.
+    reached: Arc<AtomicU64>,
 }
 
 impl Read for Counting {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let n = self.inner.read(buf)?;
         if n > 0 {
+            self.pos += n as u64;
+            self.reached.store(self.pos, Ordering::Relaxed);
+            let now = Instant::now();
             let mut p = self.shared.progress.lock().unwrap();
-            p.sent += n as u64;
-            p.last = Some(Instant::now());
+            p.last = Some(now);
+            if self.track {
+                p.sent += n as u64;
+                p.last_byte = Some(now);
+                if self.joined {
+                    let f = &mut p.files[self.idx];
+                    f.sent = f.sent.max(self.pos);
+                }
+            }
         }
         Ok(n)
     }
 }
 
+const IF_RANGE: &str = "If-Range";
+
 fn serve(req: Request, sh: &Arc<Shared>, idx: &str, attachment: bool) {
-    let Some((i, item)) = idx.parse::<usize>().ok().and_then(|i| sh.items.get(i).map(|it| (i, it))) else {
+    let Some((i, item)) = idx.parse::<usize>().ok().and_then(|i| sh.item(i).map(|it| (i, it))).filter(|(_, it)| it.text.is_none())
+    else {
         return not_found(req);
     };
     let Ok(mut file) = File::open(&item.path) else {
@@ -439,15 +636,19 @@ fn serve(req: Request, sh: &Arc<Shared>, idx: &str, attachment: bool) {
     sh.touch();
 
     let size = item.size;
-    let range = req
-        .headers()
-        .iter()
-        .find(|h| h.field.equiv("Range"))
-        .and_then(|h| parse_range(h.value.as_str(), size));
+    // Safari only offers to resume a broken download when the file has a tag, and sends the tag
+    // back in If-Range so that it never glues two versions of a file together.
+    let modified = file.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok());
+    let tag = format!("\"{size:x}-{:x}\"", modified.map_or(0, |d| d.as_nanos()));
+    let field = |name: &'static str| req.headers().iter().find(|h| h.field.equiv(name)).map(|h| h.value.as_str());
+    let range = field("Range")
+        .filter(|_| field(IF_RANGE).is_none_or(|t| t.trim() == tag))
+        .and_then(|value| parse_range(value, size));
     let (start, end, status) = match range {
         Some((s, e)) => (s, e, 206),
         None => (0, size.saturating_sub(1), 200),
     };
+    let resumes = range.is_some() && field(IF_RANGE).is_some();
     let len = if size == 0 { 0 } else { end - start + 1 };
     if file.seek(SeekFrom::Start(start)).is_err() {
         return not_found(req);
@@ -457,6 +658,7 @@ fn serve(req: Request, sh: &Arc<Shared>, idx: &str, attachment: bool) {
     let mut headers = vec![
         header("Content-Type", item.mime),
         header("Accept-Ranges", "bytes"),
+        header("ETag", &tag),
         header(
             "Content-Disposition",
             &format!(
@@ -471,18 +673,41 @@ fn serve(req: Request, sh: &Arc<Shared>, idx: &str, attachment: bool) {
     }
 
     let counts = *req.method() != Method::Head;
-    let whole_file = start == 0 && len == size;
-    let reader = Counting { inner: file.take(len), shared: sh.clone() };
+    // Only a download counts as received. The page loads its previews (/v/) by itself, before
+    // the user has saved anything.
+    let track = counts && attachment;
+    // Safari may fetch a download in several ranges: it is complete when this one runs to the
+    // end of the file and leaves no gap before it.
+    let (joined, completes) = {
+        let mut p = sh.progress.lock().unwrap();
+        let f = &mut p.files[i];
+        // With If-Range the phone is carrying on with bytes it already has.
+        let joined = start <= f.sent || resumes;
+        let completes = joined && start + len == size;
+        if track && completes {
+            // The phone says what it really has: less than went out when the connection broke,
+            // even for a file that looked finished from here.
+            f.sent = start;
+            f.done = false;
+        }
+        (joined, completes)
+    };
+    let reached = Arc::new(AtomicU64::new(start));
+    let reader =
+        Counting { inner: file.take(len), shared: sh.clone(), idx: i, pos: start, track, joined, reached: reached.clone() };
     sh.progress.lock().unwrap().active += 1;
+    // Never in chunks: with its length known, Safari can show the progress and resume it.
     let ok = req
-        .respond(Response::new(StatusCode(status), headers, reader, Some(len as usize), None))
+        .respond(Response::new(StatusCode(status), headers, reader, Some(len as usize), None).with_chunked_threshold(usize::MAX))
         .is_ok();
 
     let mut p = sh.progress.lock().unwrap();
     p.active -= 1;
     p.last = Some(Instant::now());
-    if ok && counts && whole_file {
-        p.done[i] = true;
+    // `ok` alone is not enough: tiny_http also reports success when the phone hangs up halfway.
+    if ok && track && completes && reached.load(Ordering::Relaxed) == size {
+        p.files[i].done = true;
+        p.files[i].sent = size;
     }
 }
 
@@ -526,6 +751,30 @@ fn percent_encode(s: &str) -> String {
     out
 }
 
+/// The address with everything outside ASCII percent-encoded, as a header needs it.
+fn ascii_url(url: &str) -> String {
+    url.chars().map(|c| if c.is_ascii() { c.to_string() } else { percent_encode(&c.to_string()) }).collect()
+}
+
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let hex = |b: Option<&u8>| b.and_then(|b| (*b as char).to_digit(16));
+        if bytes[i] == b'%'
+            && let (Some(a), Some(b)) = (hex(bytes.get(i + 1)), hex(bytes.get(i + 2)))
+        {
+            out.push((a * 16 + b) as u8);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 fn html_escape(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
@@ -547,178 +796,7 @@ fn human(bytes: u64) -> String {
     }
 }
 
-/// The page the iPhone sees after scanning.
-/// Text of the download page, in the iPhone's language.
-struct Lang {
-    code: &'static str,
-    dir: &'static str,
-    title: &'static str,
-    heading: &'static str,
-    files: &'static str,
-    download: &'static str,
-    /// Tips; `{shortcut}` is replaced by the shortcut's URL.
-    tips: &'static str,
-    /// Banner while the screen is kept on during a download, and once everything is in.
-    awake: &'static str,
-    finished: &'static str,
-}
-
-const AR: Lang = Lang {
-    code: "ar",
-    dir: "rtl",
-    title: "من الكمبيوتر",
-    heading: "ملفات من الكمبيوتر",
-    files: "ملف",
-    download: "تحميل",
-    tips: "• <b>الصور:</b> اضغط مطوّل على الصورة ← «إضافة إلى الصور».<br>\
-• <b>المقاطع والملفات:</b> «تحميل» يحفظها في تطبيق الملفات ← التنزيلات، ومن هناك زر المشاركة ← «حفظ الفيديو».<br>\
-• <b>تبي تنحفظ في الصور مباشرة؟</b> <a href=\"{shortcut}\" style=\"color:var(--acc)\">ثبّت اختصار Save from PC</a> مرة وحدة، وبعدها اختر Photos في الكمبيوتر.",
-    awake: "الشاشة بتبقى شغالة لين يخلص التحميل · خل الصفحة مفتوحة",
-    finished: "خلص التحميل ✓",
-};
-
-const EN: Lang = Lang {
-    code: "en",
-    dir: "ltr",
-    title: "From your PC",
-    heading: "Files from your PC",
-    files: "file(s)",
-    download: "Download",
-    tips: "• <b>Photos:</b> touch and hold a photo, then “Add to Photos”.<br>\
-• <b>Videos and files:</b> “Download” saves to the Files app, in Downloads; open it there, then Share → “Save Video”.<br>\
-• <b>Want them straight in Photos?</b> <a href=\"{shortcut}\" style=\"color:var(--acc)\">Add the Save from PC shortcut</a> once, then pick Photos on the PC.",
-    awake: "The screen stays on until the download finishes · keep this page open",
-    finished: "Download finished ✓",
-};
-
-/// A 3-second silent black video. Playing it muted and looped keeps the iPhone from locking,
-/// which would pause Safari's download. (The Wake Lock API would do it, but iOS only allows it
-/// on HTTPS pages and this page is plain HTTP on the local network.)
-const KEEP_AWAKE_MP4_B64: &str = include_str!("../assets/keepawake.b64");
-
-fn page(sh: &Shared, l: &Lang) -> String {
-    let t = &sh.token;
-    let mut cards = String::new();
-    for (i, it) in sh.items.iter().enumerate() {
-        let preview = if it.mime.starts_with("image/") {
-            format!(r#"<img src="/{t}/v/{i}" loading="lazy" alt="">"#)
-        } else if matches!(it.mime, "video/mp4" | "video/quicktime" | "video/x-m4v") {
-            format!(r#"<video src="/{t}/v/{i}#t=0.1" controls playsinline preload="metadata"></video>"#)
-        } else {
-            String::new()
-        };
-        cards.push_str(&format!(
-            r#"<div class="card">{preview}<div class="row"><div class="meta"><div class="name">{name}</div><div class="size">{size}</div></div><a class="btn" href="/{t}/d/{i}" download>{download}</a></div></div>"#,
-            download = l.download,
-            name = html_escape(&it.name),
-            size = human(it.size),
-        ));
-    }
-    let total: u64 = sh.items.iter().map(|i| i.size).sum();
-    let count = sh.items.len();
-    format!(
-        r#"<!DOCTYPE html>
-<html lang="{code}" dir="{dir}"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta name="color-scheme" content="dark light">
-<title>{title}</title>
-<style>
-:root{{--bg:#0f1115;--card:#1a1d24;--fg:#f2f3f5;--mut:#9aa0aa;--acc:#0a84ff}}
-@media (prefers-color-scheme: light){{:root{{--bg:#f2f2f7;--card:#fff;--fg:#111;--mut:#6b7280}}}}
-*{{box-sizing:border-box}}
-body{{margin:0;padding:20px 16px 40px;background:var(--bg);color:var(--fg);font:16px -apple-system,system-ui,sans-serif}}
-h1{{font-size:22px;margin:4px 0 2px}}
-.sub{{color:var(--mut);font-size:14px;margin-bottom:16px}}
-.card{{background:var(--card);border-radius:16px;padding:12px;margin-bottom:12px;overflow:hidden}}
-.card img,.card video{{display:block;width:100%;max-height:60vh;object-fit:contain;border-radius:10px;margin-bottom:10px;background:#000}}
-.row{{display:flex;align-items:center;gap:12px}}
-.meta{{flex:1;min-width:0}}
-.name{{font-weight:600;overflow-wrap:anywhere}}
-.size{{color:var(--mut);font-size:13px;margin-top:2px}}
-.btn{{background:var(--acc);color:#fff;text-decoration:none;font-weight:600;padding:10px 18px;border-radius:12px;white-space:nowrap}}
-.tips{{color:var(--mut);font-size:13px;line-height:1.7;margin-top:18px}}
-#awake{{display:none;position:sticky;top:8px;z-index:9;background:var(--acc);color:#fff;font-size:14px;font-weight:600;padding:10px 14px;border-radius:12px;margin-bottom:12px}}
-#awake.done{{background:#34c759}}
-#nosleep{{position:fixed;bottom:0;left:0;width:2px;height:2px;opacity:.01;pointer-events:none}}
-</style></head><body>
-<div id="awake"></div>
-<h1>📥 {heading}</h1>
-<div class="sub">{count} {files} · {total}</div>
-{cards}
-<div class="tips">
-{tips}
-</div>
-<script>
-// Keep the screen on while Safari downloads: a locked iPhone pauses the download.
-(function(){{
-  var banner=document.getElementById('awake'), video=null, lock=null, timer=null, fails=0;
-  function on(){{
-    if(timer) return;
-    // HTTPS only on iOS, so usually missing here; harmless to try.
-    if('wakeLock' in navigator){{
-      navigator.wakeLock.request('screen').then(function(l){{lock=l}}).catch(function(){{}});
-    }}
-    // A playing video keeps the iPhone awake, but Safari ignores videos with `loop`
-    // (it lets the screen sleep for those), so play it plainly and rewind it before it ends.
-    // Must start inside the tap, so no await before play().
-    video=document.createElement('video');
-    video.id='nosleep'; video.muted=true;
-    video.setAttribute('muted',''); video.setAttribute('playsinline','');
-    video.setAttribute('title','Keep awake');
-    video.src='data:video/mp4;base64,{video}';
-    video.addEventListener('timeupdate',function(){{ if(video && video.currentTime>1.5) video.currentTime=0.2; }});
-    video.addEventListener('ended',function(){{ if(video){{video.currentTime=0; video.play();}} }});
-    document.body.appendChild(video);
-    var p=video.play(); if(p) p.catch(function(){{}});
-    banner.className=''; banner.textContent={awake:?}; banner.style.display='block';
-    timer=setInterval(poll,2000);
-  }}
-  function off(done){{
-    clearInterval(timer); timer=null;
-    if(lock){{lock.release().catch(function(){{}}); lock=null}}
-    if(video){{video.pause(); video.remove(); video=null}}
-    if(done){{banner.className='done'; banner.textContent={finished:?}}} else banner.style.display='none';
-  }}
-  function poll(){{
-    fetch('/{t}/status',{{cache:'no-store'}}).then(function(r){{return r.text()}}).then(function(s){{
-      fails=0; var n=s.split(' ').map(Number);
-      if(n[0]>=n[1] && n[2]===0) off(true);
-    }}).catch(function(){{
-      // The PC closes the server once everything is downloaded.
-      if(++fails>=3) off(true);
-    }});
-  }}
-  document.querySelectorAll('a.btn').forEach(function(a){{a.addEventListener('click',on)}});
-}})();
-</script>
-</body></html>"#,
-        video = KEEP_AWAKE_MP4_B64.trim(),
-        awake = l.awake,
-        finished = l.finished,
-        code = l.code,
-        dir = l.dir,
-        title = l.title,
-        heading = l.heading,
-        files = l.files,
-        tips = l.tips.replace("{shortcut}", &format!("/{t}/shortcut")),
-        total = human(total),
-    )
-}
-
-// ---------------------------------------------------------------- window
-
-#[derive(Clone, Copy, PartialEq)]
-enum Mode {
-    /// QR runs the "Save from PC" shortcut, which saves straight into Photos.
-    Photos,
-    /// QR opens the download page in Safari.
-    Browser,
-    /// QR downloads the "Save from PC" shortcut itself, to add it on the iPhone (once).
-    GetShortcut,
-}
-
-/// The iPhone shortcut, exported from Shortcuts (signed by Apple, shareable with anyone).
-const SHORTCUT_FILE: &[u8] = include_bytes!("../assets/Save from PC.shortcut");
+// ---------------------------------------------------------------- QR
 
 struct Qr {
     width: usize,
@@ -737,7 +815,7 @@ impl Qr {
     fn draw(&self, ui: &mut egui::Ui, side: f32) {
         let (rect, _) = ui.allocate_exact_size(egui::vec2(side, side), egui::Sense::hover());
         let painter = ui.painter_at(rect);
-        painter.rect_filled(rect, 10.0, egui::Color32::WHITE);
+        painter.rect_filled(rect, 14.0, egui::Color32::WHITE);
         let quiet = 3.0;
         let module = side / (self.width as f32 + quiet * 2.0);
         for y in 0..self.width {
@@ -749,290 +827,6 @@ impl Qr {
                 }
             }
         }
-    }
-}
-
-#[derive(Clone, Copy, PartialEq)]
-enum Net {
-    /// Home network address: fastest, iPhone must be on the same Wi-Fi.
-    Wifi,
-    /// Tailscale address: works from any network while Tailscale is on.
-    Anywhere,
-}
-
-/// Remembers the last network choice next to the exe.
-fn net_setting_path() -> Option<PathBuf> {
-    Some(std::env::current_exe().ok()?.with_file_name("network.txt"))
-}
-
-fn load_net() -> Net {
-    match net_setting_path().and_then(|p| std::fs::read_to_string(p).ok()).as_deref().map(str::trim) {
-        Some("anywhere") => Net::Anywhere,
-        _ => Net::Wifi,
-    }
-}
-
-fn save_net(net: Net) {
-    if let Some(p) = net_setting_path() {
-        let _ = std::fs::write(p, if net == Net::Anywhere { "anywhere" } else { "wifi" });
-    }
-}
-
-struct App {
-    shared: Arc<Shared>,
-    mode: Mode,
-    net: Net,
-    qr: Qr,
-    qr_for: (Mode, Net),
-    photos_count: usize,
-    total: u64,
-    started: Instant,
-    finished_at: Option<Instant>,
-    update: Arc<Mutex<Check>>,
-}
-
-/// "Check for updates" link, or the result of a check.
-fn update_row(ui: &mut egui::Ui, state: &Arc<Mutex<Check>>) {
-    let now = state.lock().unwrap().clone();
-    let small = |s: &str| egui::RichText::new(s).small();
-    match now {
-        Check::Idle => {
-            if ui.link(small("Check for updates")).clicked() {
-                update::check(state.clone(), false);
-            }
-        }
-        Check::Checking => {
-            ui.label(small("Checking for updates…").weak());
-        }
-        Check::UpToDate => {
-            ui.label(small(&format!("Up to date · v{}", env!("CARGO_PKG_VERSION"))).weak());
-        }
-        Check::Available(tag) => {
-            let text = small(&format!("Update {tag} available · Install")).color(egui::Color32::from_rgb(255, 159, 10));
-            if ui.link(text).clicked() {
-                update::install(state.clone(), tag);
-            }
-        }
-        Check::Downloading => {
-            ui.label(small("Downloading update…").weak());
-        }
-        Check::Failed(e) => {
-            if ui.link(small(&format!("{e} · Try again"))).clicked() {
-                update::check(state.clone(), false);
-            }
-        }
-    }
-}
-
-impl App {
-    fn new(shared: Arc<Shared>) -> Self {
-        let photos_count = shared.items.iter().filter(|i| i.photos_ok()).count();
-        let total = shared.items.iter().map(|i| i.size).sum();
-        let mode = if photos_count > 0 { Mode::Photos } else { Mode::Browser };
-        // Use the saved choice when that network is available, else whichever one is.
-        let net = match load_net() {
-            Net::Anywhere if shared.tailscale.is_some() => Net::Anywhere,
-            _ if shared.lan.is_some() => Net::Wifi,
-            _ => Net::Anywhere,
-        };
-        let mut app = Self {
-            qr: Qr::new(""),
-            qr_for: (mode, net),
-            mode,
-            net,
-            photos_count,
-            total,
-            shared,
-            started: Instant::now(),
-            finished_at: None,
-            update: Arc::new(Mutex::new(Check::Idle)),
-        };
-        // Quiet check: only says something when a newer version exists.
-        update::check(app.update.clone(), true);
-        app.qr = Qr::new(&app.qr_text());
-        app
-    }
-
-    fn ip(&self) -> IpAddr {
-        let (preferred, other) = match self.net {
-            Net::Wifi => (self.shared.lan, self.shared.tailscale),
-            Net::Anywhere => (self.shared.tailscale, self.shared.lan),
-        };
-        preferred.or(other).expect("main() checked that one address exists")
-    }
-
-    fn page_url(&self) -> String {
-        format!("{}/", self.shared.base(self.ip()))
-    }
-
-    fn qr_text(&self) -> String {
-        match self.mode {
-            Mode::Browser => self.page_url(),
-            Mode::GetShortcut => format!("{}/shortcut", self.shared.base(self.ip())),
-            Mode::Photos => format!(
-                "shortcuts://run-shortcut?name={}&input=text&text={}",
-                percent_encode(SHORTCUT_NAME),
-                percent_encode(&format!("{}/list", self.shared.base(self.ip())))
-            ),
-        }
-    }
-
-    /// Two equal buttons side by side, centred; returns which one was clicked.
-    fn switch(ui: &mut egui::Ui, a: (&str, bool, bool), b: (&str, bool, bool)) -> Option<bool> {
-        let mut clicked = None;
-        ui.horizontal(|ui| {
-            let w = 130.0 * 2.0 + ui.spacing().item_spacing.x;
-            ui.add_space(((ui.available_width() - w) / 2.0).max(0.0));
-            for (first, (label, selected, enabled)) in [(true, a), (false, b)] {
-                let button = egui::Button::selectable(selected, label);
-                if ui.add_enabled_ui(enabled, |ui| ui.add_sized([130.0, 26.0], button)).inner.clicked() {
-                    clicked = Some(first);
-                }
-            }
-        });
-        clicked
-    }
-}
-
-impl eframe::App for App {
-    fn ui(&mut self, root: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        let ctx = &root.ctx().clone();
-        ctx.request_repaint_after(Duration::from_millis(200));
-
-        let (done, all_done, active, phone_seen, sent, last) = {
-            let p = self.shared.progress.lock().unwrap();
-            (
-                p.done.iter().filter(|d| **d).count(),
-                p.done.iter().all(|d| *d),
-                p.active,
-                p.phone_seen,
-                p.sent,
-                p.last,
-            )
-        };
-
-        if all_done && active == 0 && self.finished_at.is_none() {
-            self.finished_at = Some(Instant::now());
-        }
-        let idle = last.unwrap_or(self.started).elapsed();
-        if self.finished_at.is_some_and(|t| t.elapsed() > CLOSE_AFTER_DONE) || (active == 0 && idle > IDLE_TIMEOUT) {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-        }
-
-        let count = self.shared.items.len();
-        let blue = egui::Color32::from_rgb(10, 132, 255);
-        egui::CentralPanel::default().show(root, |ui| {
-            ui.vertical_centered(|ui| {
-                ui.add_space(2.0);
-                // Where it goes: Photos (shortcut) or Safari.
-                if let Some(first) = App::switch(
-                    ui,
-                    ("Photos", self.mode == Mode::Photos, self.photos_count > 0),
-                    ("Browser", self.mode == Mode::Browser, true),
-                ) {
-                    self.mode = if first { Mode::Photos } else { Mode::Browser };
-                }
-                // How it gets there: home Wi-Fi or Tailscale.
-                if let Some(first) = App::switch(
-                    ui,
-                    ("Home Wi-Fi", self.net == Net::Wifi, self.shared.lan.is_some()),
-                    ("Anywhere", self.net == Net::Anywhere, self.shared.tailscale.is_some()),
-                ) {
-                    self.net = if first { Net::Wifi } else { Net::Anywhere };
-                    save_net(self.net);
-                }
-                if self.qr_for != (self.mode, self.net) {
-                    self.qr = Qr::new(&self.qr_text());
-                    self.qr_for = (self.mode, self.net);
-                }
-                ui.add_space(8.0);
-
-                self.qr.draw(ui, 280.0);
-                ui.add_space(4.0);
-                let hint = match self.mode {
-                    Mode::Photos => format!("Runs the “{SHORTCUT_NAME}” shortcut, saves to Photos"),
-                    Mode::Browser => "Opens a download page in Safari".to_string(),
-                    Mode::GetShortcut => "Scan, open the file, then tap Add Shortcut (one time)".to_string(),
-                };
-                ui.label(egui::RichText::new(hint).weak().small());
-                match self.mode {
-                    Mode::Photos => {
-                        if ui.link(egui::RichText::new("No shortcut on the iPhone yet? Get it").small()).clicked() {
-                            self.mode = Mode::GetShortcut;
-                        }
-                    }
-                    Mode::GetShortcut => {
-                        if ui.link(egui::RichText::new("Back to sending").small()).clicked() {
-                            self.mode = if self.photos_count > 0 { Mode::Photos } else { Mode::Browser };
-                        }
-                    }
-                    Mode::Browser => {}
-                }
-                let net_hint = match self.net {
-                    Net::Wifi => "iPhone on the same Wi-Fi as this PC",
-                    Net::Anywhere => "Any network · Tailscale on, on the iPhone",
-                };
-                ui.label(egui::RichText::new(net_hint).weak().small());
-                if self.shared.tailscale.is_none() {
-                    ui.label(egui::RichText::new("Anywhere: Tailscale is not running on this PC").weak().small());
-                }
-                let orange = egui::Color32::from_rgb(255, 159, 10);
-                let big = self.shared.items.iter().filter(|i| i.photos_format() && i.too_big()).count();
-                if big > 0 && (self.mode == Mode::Photos || self.photos_count == 0) {
-                    let what = if big == 1 { "This video is".to_string() } else { format!("{big} videos are") };
-                    ui.label(egui::RichText::new(format!("{what} over 1 GB, too big for the shortcut:")).color(orange).small());
-                    ui.label(egui::RichText::new("use Browser, then save it from Files").color(orange).small());
-                }
-                let other = count - self.photos_count - big;
-                if self.mode == Mode::Photos && other > 0 {
-                    ui.label(
-                        egui::RichText::new(format!("{other} other file(s) are not photos/videos: use Browser"))
-                            .color(orange)
-                            .small(),
-                    );
-                }
-                ui.add_space(8.0);
-
-                let title = if count == 1 {
-                    display(&self.shared.items[0].name)
-                } else {
-                    format!("{count} files")
-                };
-                ui.label(egui::RichText::new(title).strong().size(16.0));
-                ui.label(egui::RichText::new(human(self.total)).weak());
-                ui.add_space(6.0);
-
-                let (status, color) = if self.finished_at.is_some() {
-                    ("Done!".to_string(), egui::Color32::from_rgb(52, 199, 89))
-                } else if active > 0 {
-                    (format!("Sending… {}", human(sent)), blue)
-                } else if phone_seen {
-                    let s = if count > 1 {
-                        format!("Connected · {done}/{count} received")
-                    } else {
-                        "Connected".to_string()
-                    };
-                    (s, blue)
-                } else {
-                    ("Scan with the iPhone camera".to_string(), ui.visuals().text_color())
-                };
-                ui.label(egui::RichText::new(status).color(color).size(15.0));
-                ui.add_space(8.0);
-
-                ui.horizontal(|ui| {
-                    let w = 150.0 * 2.0 + ui.spacing().item_spacing.x;
-                    ui.add_space(((ui.available_width() - w) / 2.0).max(0.0));
-                    if ui.add_sized([150.0, 28.0], egui::Button::new("Copy link")).clicked() {
-                        ctx.copy_text(self.page_url());
-                    }
-                    if ui.add_sized([150.0, 28.0], egui::Button::new("Stop")).clicked() {
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                    }
-                });
-                ui.add_space(4.0);
-                update_row(ui, &self.update);
-            });
-        });
     }
 }
 
@@ -1054,17 +848,18 @@ struct InstallerApp {
 
 fn run_installer() {
     let app = InstallerApp { state: SetupState::Ready, update: setup::is_installed(), icon: None, shortcut: None };
-    let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
+    let options = theme::native_options(
+        egui::ViewportBuilder::default()
             .with_title(format!("{} Setup", setup::APP_NAME))
             .with_inner_size([380.0, 330.0])
             .with_resizable(false)
             .with_maximize_button(false)
             .with_icon(app_icon()),
-        centered: true,
-        ..Default::default()
-    };
-    let _ = eframe::run_native("Send to iPhone Setup", options, Box::new(move |_cc| Ok(Box::new(app))));
+    );
+    let _ = eframe::run_native("Send to iPhone Setup", options, Box::new(move |cc| {
+        theme::apply(&cc.egui_ctx);
+        Ok(Box::new(app))
+    }));
 }
 
 impl InstallerApp {
@@ -1152,5 +947,52 @@ impl eframe::App for InstallerApp {
                 }
             });
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn links() {
+        assert_eq!(as_link(" https://example.com/a?b=c \n").as_deref(), Some("https://example.com/a?b=c"));
+        assert_eq!(as_link("www.example.com").as_deref(), Some("https://www.example.com"));
+        assert_eq!(as_link("HTTP://EXAMPLE.COM").as_deref(), Some("HTTP://EXAMPLE.COM"));
+        for text in ["https://a.com and more", "https://", "javascript:alert(1)", "hello", "https://a.com\nhttps://b.com"] {
+            assert_eq!(as_link(text), None, "{text}");
+        }
+        assert_eq!(ascii_url("https://a.com/صورة"), "https://a.com/%D8%B5%D9%88%D8%B1%D8%A9");
+    }
+
+    #[test]
+    fn percent() {
+        for text in ["صورة 1.jpg", "100%", "a&b=c+d", "%zz", "%"] {
+            assert_eq!(percent_decode(&percent_encode(text)), text);
+        }
+        assert_eq!(percent_decode("%zz%4"), "%zz%4");
+    }
+
+    #[test]
+    fn text_items() {
+        let item = Item::text("\r\n  مرحبا\r\nسطر\0 ثاني").unwrap();
+        assert_eq!(item.name, "مرحبا");
+        assert_eq!(item.text.as_deref(), Some("\n  مرحبا\nسطر ثاني"));
+        assert!(Item::text(" \r\n\t").is_none());
+    }
+
+    /// The server comes and goes, and really lets go of its port.
+    #[test]
+    fn server_stops() {
+        let shared = Arc::new(Shared::new(None, None));
+        for _ in 0..3 {
+            shared.set_running(true).unwrap();
+            let port = shared.port.load(Ordering::Relaxed);
+            assert!(TcpStream::connect((Ipv4Addr::LOCALHOST, port)).is_ok());
+            shared.set_running(false).unwrap();
+            assert!(!shared.running());
+            thread::sleep(Duration::from_millis(300));
+            assert!(TcpStream::connect((Ipv4Addr::LOCALHOST, port)).is_err());
+        }
     }
 }

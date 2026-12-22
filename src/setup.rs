@@ -56,6 +56,9 @@ pub fn is_installed() -> bool {
 
 /// Closes other running copies so the exe can be replaced or removed.
 fn close_other_instances() {
+    // Politely first, so the icon next to the clock goes with its process.
+    crate::tray::quit();
+    std::thread::sleep(Duration::from_millis(200));
     let _ = Command::new("taskkill")
         .args(["/F", "/FI", "IMAGENAME eq qr-send.exe", "/FI"])
         .arg(format!("PID ne {}", std::process::id()))
@@ -117,6 +120,10 @@ pub fn install() -> Result<(), String> {
     reg(key.set_value("NoModify", &1u32))?;
     reg(key.set_value("NoRepair", &1u32))?;
     reg(key.set_value("EstimatedSize", &size_kb))?;
+    // Replacing the exe closed the icon next to the clock; bring it back if it was on.
+    if crate::tray::enabled() {
+        let _ = Command::new(&exe).arg("--tray").spawn();
+    }
     Ok(())
 }
 
@@ -131,6 +138,7 @@ pub fn uninstall(quiet: bool) {
             return;
         }
     }
+    let _ = crate::tray::set_enabled(false);
     close_other_instances();
     for link in links() {
         let _ = std::fs::remove_file(link);
