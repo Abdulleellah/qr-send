@@ -30,6 +30,7 @@ pub mod icon {
     pub const FILE: &str = "\u{E8A5}";
     pub const RECENT: &str = "\u{E81C}";
     pub const SMALLER: &str = "\u{E73F}";
+    pub const PHONE: &str = "\u{E8EA}";
     pub const CHEVRON: &str = "\u{E70D}";
 }
 

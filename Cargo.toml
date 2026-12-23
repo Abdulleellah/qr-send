@@ -30,16 +30,23 @@ version = "0.3"
 [dependencies.windows]
 version = "0.62"
 features = [
+    "Data_Xml_Dom",
     "Foundation",
     "Media_MediaProperties",
     "Media_Transcoding",
     "Storage_FileProperties",
     "Storage_Search",
     "Storage_Streams",
+    "UI_Notifications",
     "Win32_Foundation",
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
     "Win32_Graphics_Imaging",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_NetworkManagement_WindowsFirewall",
+    "Win32_Networking_WinSock",
+    "Win32_Security",
     "Win32_Storage_FileSystem",
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
@@ -57,6 +64,11 @@ features = [
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ]
+
+# With fixes for connections that got no answer when several arrived at once, and for the memory
+# taken when a big upload is cut off.
+[patch.crates-io]
+tiny_http = { path = "vendor/tiny_http" }
 
 [profile.release]
 opt-level = 3

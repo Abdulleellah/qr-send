@@ -1,7 +1,8 @@
 //! Files from the iPhone. The page sends each file in small pieces; they are written straight to
 //! a temporary file in Downloads\From iPhone, which gets its real name once it is complete.
 
-use crate::{Item, Shared, convert, percent_decode, popup, thumb, tray};
+use crate::tray::News;
+use crate::{Caller, Item, Shared, convert, percent_decode, popup, seen, settings, thumb, tray, ui};
 use std::fs::File;
 use std::io;
 use std::os::windows::fs::FileExt;
@@ -13,6 +14,7 @@ use tiny_http::{Request, Response};
 use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS};
 use windows::Win32::Storage::FileSystem::{GetDiskFreeSpaceExW, MOVE_FILE_FLAGS, MoveFileExW};
 use windows::Win32::System::Com::CoTaskMemFree;
+use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::UI::Shell::{FOLDERID_Downloads, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
 use windows::core::HSTRING;
 
@@ -47,10 +49,18 @@ pub struct Incoming {
     touched: Instant,
     /// The saved file, for the preview and for showing it in its folder; or a text.
     pub item: Option<Arc<Item>>,
+    /// It was on this PC already.
+    pub same: bool,
+}
+
+/// The folder the user chose, while it is there, or Downloads\From iPhone.
+pub fn folder() -> Option<PathBuf> {
+    let own = settings::get(settings::FOLDER).filter(|p| !p.is_empty()).map(PathBuf::from);
+    own.filter(|dir| dir.is_dir()).or_else(usual_folder)
 }
 
 /// Downloads\From iPhone, wherever the user keeps Downloads.
-pub fn folder() -> Option<PathBuf> {
+pub fn usual_folder() -> Option<PathBuf> {
     #[cfg(debug_assertions)]
     if let Some(dir) = std::env::var_os("QR_SEND_TEST_FOLDER") {
         return Some(dir.into());
@@ -70,7 +80,7 @@ fn reply(req: Request, status: u16, body: &str) {
 
 /// POST /<token>/up?id=&batch=&from=&size=&left=&name=  with bytes `from..` of the file as body.
 /// Answers "got <n>" (send from there next) or "done".
-pub fn upload(mut req: Request, sh: &Arc<Shared>, query: &str) {
+pub fn upload(mut req: Request, sh: &Arc<Shared>, query: &str, who: &Caller) {
     let field = |key: &str| {
         query.split('&').find_map(|pair| pair.strip_prefix(key)?.strip_prefix('=')).map(percent_decode)
     };
@@ -80,6 +90,8 @@ pub fn upload(mut req: Request, sh: &Arc<Shared>, query: &str) {
     else {
         return reply(req, 400, "bad request");
     };
+    // Two phones may send the same file at the same time.
+    let id = who.device.as_ref().map_or(id.clone(), |d| format!("{}-{id}", d.key));
     let len = len as u64;
     if from.checked_add(len).is_none_or(|end| end > size) || (len == 0 && size > 0) {
         return reply(req, 400, "bad request");
@@ -113,8 +125,9 @@ pub fn upload(mut req: Request, sh: &Arc<Shared>, query: &str) {
         match p.incoming.iter_mut().find(|f| f.id == id) {
             // The answer to the last piece got lost on the way: say it again.
             Some(f) if f.state == State::Done => {
+                let answer = done(f.same);
                 drop(p);
-                return reply(req, 200, "done");
+                return reply(req, 200, answer);
             }
             Some(f) if f.size != size => {
                 drop(p);
@@ -157,6 +170,7 @@ pub fn upload(mut req: Request, sh: &Arc<Shared>, query: &str) {
                         part,
                         touched: Instant::now(),
                         item: None,
+                        same: false,
                     });
                     Some(file)
                 }
@@ -195,7 +209,7 @@ pub fn upload(mut req: Request, sh: &Arc<Shared>, query: &str) {
             f.got += more;
             f.touched = Instant::now();
             if sh.direct {
-                popup::piece(&id, &f.name, size, f.got, number("left").unwrap_or(0));
+                popup::piece(&id, &f.name, size, f.got, number("left").unwrap_or(0), &who.name());
             }
             p.received += more;
         }
@@ -216,10 +230,8 @@ pub fn upload(mut req: Request, sh: &Arc<Shared>, query: &str) {
     let Some((part, name)) = finish else {
         return if got == size { reply(req, 503, "busy") } else { reply(req, 200, &format!("got {got}")) };
     };
-    let saved = folder().ok_or(io::ErrorKind::NotFound.into()).and_then(|dir| place(&part, &dir, &name));
-    match saved {
-        Ok(path) => {
-            let path = convert::received(path);
+    match settle(&part, &name) {
+        Ok(Saved { path, same }) => {
             let size = std::fs::metadata(&path).map_or(size, |m| m.len());
             let item = Arc::new(Item::file(path, size));
             let left = {
@@ -228,21 +240,76 @@ pub fn upload(mut req: Request, sh: &Arc<Shared>, query: &str) {
                     f.name = item.name.clone();
                     f.state = State::Done;
                     f.item = Some(item.clone());
+                    f.same = same;
                 }
                 p.phone_left
             };
             if sh.direct {
                 popup::saved(&id);
-                tray::arrived(item, left);
+                tray::arrived(News::new(item, who, same), left);
             } else {
                 thumb::load_in_background(vec![item]);
             }
-            reply(req, 200, "done");
+            reply(req, 200, done(same));
         }
         Err(_) => {
             fail(sh, &id);
             reply(req, 500, "could not save");
         }
+    }
+}
+
+/// What the page hears about a saved file.
+fn done(same: bool) -> &'static str {
+    if same { "done same" } else { "done" }
+}
+
+pub struct Saved {
+    pub path: PathBuf,
+    /// The very same file was here already; `path` is that one.
+    pub same: bool,
+}
+
+/// Gives a complete file its place and name, unless it was saved before.
+pub fn settle(part: &Path, name: &str) -> io::Result<Saved> {
+    let print = if settings::off(settings::SKIP_SAME) { None } else { seen::print(part).ok() };
+    let dir = match (folder().ok_or(io::ErrorKind::NotFound)?, inner_folder(name)) {
+        (dir, Some(inner)) => dir.join(inner),
+        (dir, None) => dir,
+    };
+    if let Some(print) = &print {
+        let twin = dir.join(name);
+        let twin = seen::same_bytes(part, &twin).unwrap_or(false).then_some(twin);
+        if let Some(path) = twin.or_else(|| seen::find(print, part)) {
+            std::fs::remove_file(part)?;
+            return Ok(Saved { path, same: true });
+        }
+    }
+    std::fs::create_dir_all(&dir)?;
+    let placed = place(part, &dir, name)?;
+    let path = convert::received(placed.clone());
+    if let Some(print) = &print {
+        seen::remember(print, &path, path != placed);
+    }
+    Ok(Saved { path, same: false })
+}
+
+/// The folder a file goes to inside the one for everything, when they are kept apart.
+fn inner_folder(name: &str) -> Option<String> {
+    match settings::get(settings::SORT)?.as_str() {
+        "kind" => {
+            let mime = crate::mime_for(Path::new(name));
+            Some(match mime.split('/').next() {
+                Some("image") => "Photos".into(),
+                Some("video") => "Videos".into(),
+                _ => "Files".into(),
+            })
+        }
+        "month" => {
+            let t = unsafe { GetLocalTime() };
+            Some(format!("{}-{:02}", t.wYear, t.wMonth))
+        }
+        _ => None,
     }
 }
 
@@ -271,7 +338,7 @@ fn fail(sh: &Shared, id: &str) {
 }
 
 /// A text or link from the phone. The page sends it again with the same id when no answer came.
-pub fn text(sh: &Shared, id: String, item: Arc<Item>) {
+pub fn text(sh: &Shared, id: String, item: Arc<Item>, who: &Caller) {
     let mut p = sh.progress.lock().unwrap();
     let id = format!("text-{id}");
     if p.incoming.iter().any(|f| f.id == id) {
@@ -291,11 +358,23 @@ pub fn text(sh: &Shared, id: String, item: Arc<Item>) {
         part: PathBuf::new(),
         touched: now,
         item: Some(item.clone()),
+        same: false,
     });
     drop(p);
     if sh.direct {
-        tray::arrived(item, 0);
+        tray::arrived(News::new(item, who, false), 0);
+    } else {
+        open_if_wanted(&item);
     }
+}
+
+/// A link opens by itself when the user asked for that. True: it did.
+pub fn open_if_wanted(item: &Item) -> bool {
+    let link = item.link.as_ref().filter(|_| settings::on(settings::OPEN_LINKS));
+    if let Some(link) = link {
+        ui::open_link(link);
+    }
+    link.is_some()
 }
 
 /// Removes what never finished; called when the window closes.

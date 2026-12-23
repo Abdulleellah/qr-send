@@ -1,10 +1,13 @@
 //! Sending from the iPhone without scanning anything: off until it is turned on. The process of
-//! the icon next to the clock then keeps a server running that only receives. Its address (a
-//! fixed port and a long random key) stays the same, so a phone that got it once, through the
+//! the icon next to the clock then keeps a server running. Its port stays the same and every
+//! device has a long random key (devices.rs), so a phone that got its address once, through the
 //! QR in the window, can use it from a shortcut in the share menu or from its Home Screen.
+//!
+//! A phone can only send, unless the outbox or the clipboard was turned on for it.
 
-use crate::receive::{self, new_part, place, write_at};
-use crate::{Item, Shared, convert, language, page, percent_decode, popup, random_token, settings, tray};
+use crate::receive::{self, new_part, write_at};
+use crate::tray::News;
+use crate::{Caller, Item, Shared, language, page, paste, percent_decode, popup, random_token, settings, tray};
 use std::fs::File;
 use std::io::{self, Read};
 use std::net::{Ipv4Addr, TcpListener};
@@ -16,24 +19,15 @@ use windows::core::PWSTR;
 
 const ON: &str = "direct";
 const PORT: &str = "direct_port";
-const KEY: &str = "direct_key";
 /// The longest text taken; files have no limit but the disk.
 const MAX_TEXT: usize = 1 << 20;
 
-#[derive(Clone, PartialEq)]
-pub struct Address {
-    pub port: u16,
-    pub key: String,
+fn saved() -> Option<u16> {
+    settings::get(PORT)?.parse().ok().filter(|p| *p > 0)
 }
 
-fn saved() -> Option<Address> {
-    let port = settings::get(PORT)?.parse().ok().filter(|p| *p > 0)?;
-    let key = settings::get(KEY).filter(|k| k.len() >= 32 && k.bytes().all(|b| b.is_ascii_alphanumeric()))?;
-    Some(Address { port, key })
-}
-
-/// The address, while this is turned on.
-pub fn address() -> Option<Address> {
+/// The port, while this is turned on.
+pub fn port() -> Option<u16> {
     saved().filter(|_| settings::on(ON))
 }
 
@@ -47,19 +41,15 @@ fn free_port() -> io::Result<u16> {
 }
 
 /// Turns it on, with the icon it runs in. Phones connected before work again.
-pub fn turn_on() -> io::Result<Address> {
-    let address = match saved() {
-        Some(address) => address,
-        None => Address { port: free_port()?, key: random_token(32) },
+pub fn turn_on() -> io::Result<()> {
+    let port = match saved() {
+        Some(port) => port,
+        None => free_port()?,
     };
-    store(&address)?;
+    settings::set(&[(ON, "on"), (PORT, &port.to_string())])?;
     tray::set_enabled(true)?;
     tray::reload();
-    Ok(address)
-}
-
-fn store(address: &Address) -> io::Result<()> {
-    settings::set(&[(ON, "on"), (PORT, &address.port.to_string()), (KEY, &address.key)])
+    Ok(())
 }
 
 pub fn turn_off() -> io::Result<()> {
@@ -68,14 +58,6 @@ pub fn turn_off() -> io::Result<()> {
     }
     tray::reload();
     Ok(())
-}
-
-/// A new key: every phone connected so far is locked out.
-pub fn forget_phones() -> io::Result<Address> {
-    let address = Address { port: free_port()?, key: random_token(32) };
-    store(&address)?;
-    tray::reload();
-    Ok(address)
 }
 
 /// "my-pc.local", which iPhones on the same network can look up, whatever the PC's IP is today.
@@ -94,10 +76,9 @@ static SERVER: Mutex<Option<Arc<Shared>>> = Mutex::new(None);
 /// Starts, moves or stops the server to match the settings. False: the port is still taken.
 pub fn apply() -> bool {
     let mut slot = SERVER.lock().unwrap();
-    let want = address();
-    if let (Some(sh), Some(a)) = (&*slot, &want)
-        && sh.token == a.key
-        && sh.fixed_port == a.port
+    let want = port();
+    if let (Some(sh), Some(port)) = (&*slot, want)
+        && sh.fixed_port == port
         && sh.running()
     {
         return true;
@@ -107,7 +88,7 @@ pub fn apply() -> bool {
         receive::discard_unfinished(&old);
     }
     let Some(want) = want else { return true };
-    let shared = Arc::new(Shared::direct(want.key, want.port));
+    let shared = Arc::new(Shared::direct(want));
     let ok = shared.set_running(true).is_ok();
     if ok {
         *slot = Some(shared);
@@ -131,8 +112,24 @@ fn reply(req: Request, status: u16, body: &str) {
     let _ = req.respond(resp);
 }
 
+/// GET /<key>/clip: what is on the clipboard, as text or as a PNG.
+pub fn clipboard(req: Request) {
+    if !settings::on(settings::CLIPBOARD) {
+        return reply(req, 403, "off");
+    }
+    let (mime, data) = match paste::shareable(true) {
+        Some(paste::Clip::Text(text)) => ("text/plain; charset=utf-8", text.into_bytes()),
+        Some(paste::Clip::Png(data)) => ("image/png", data),
+        None => return reply(req, 204, ""),
+    };
+    let resp = Response::from_data(data)
+        .with_header(crate::header("Content-Type", mime))
+        .with_header(crate::header("Cache-Control", "no-store"));
+    let _ = req.respond(resp);
+}
+
 /// POST /<token>/say?id=  with the text as body.
-pub fn say(mut req: Request, sh: &Shared, query: &str) {
+pub fn say(mut req: Request, sh: &Shared, query: &str, who: &Caller) {
     if req.body_length().is_none_or(|n| n > MAX_TEXT) {
         return reply(req, 413, "too long");
     }
@@ -143,7 +140,7 @@ pub fn say(mut req: Request, sh: &Shared, query: &str) {
     let id = query.split('&').find_map(|p| p.strip_prefix("id=")).map(percent_decode).unwrap_or_default();
     match Item::text(&String::from_utf8_lossy(&body)) {
         Some(item) => {
-            receive::text(sh, id, Arc::new(item));
+            receive::text(sh, id, Arc::new(item), who);
             reply(req, 200, "done");
         }
         None => reply(req, 400, "empty"),
@@ -268,16 +265,14 @@ impl Saving {
         Ok(())
     }
 
-    fn finish(self, name: &str) -> io::Result<Arc<Item>> {
+    fn finish(self, name: &str) -> io::Result<(Arc<Item>, bool)> {
         let Saving { part, file, .. } = self;
         drop(file);
-        let dir = receive::folder().ok_or(io::ErrorKind::NotFound)?;
-        let path = place(&part, &dir, &receive::clean_name(name)).inspect_err(|_| {
+        let saved = receive::settle(&part, &receive::clean_name(name)).inspect_err(|_| {
             let _ = std::fs::remove_file(&part);
         })?;
-        let path = convert::received(path);
-        let size = std::fs::metadata(&path)?.len();
-        Ok(Arc::new(Item::file(path, size)))
+        let size = std::fs::metadata(&saved.path)?.len();
+        Ok((Arc::new(Item::file(saved.path, size)), saved.same))
     }
 
     fn give_up(self) {
@@ -288,7 +283,8 @@ impl Saving {
 }
 
 /// What the body turned out to be, or the answer when it could not be taken.
-type Taken = Result<Vec<Arc<Item>>, (u16, &'static str)>;
+/// The flag is set for a file that was here already.
+type Taken = Result<Vec<(Arc<Item>, bool)>, (u16, &'static str)>;
 
 const GONE: (u16, &str) = (0, "");
 const FAILED: (u16, &str) = (500, "could not write");
@@ -350,7 +346,7 @@ fn form(body: &mut dyn Read, boundary: &str, size: u64, named: &dyn Fn(&str)) ->
             if !more {
                 return Err(GONE);
             }
-            items.extend(Item::text(&String::from_utf8_lossy(&text)).map(Arc::new));
+            items.extend(Item::text(&String::from_utf8_lossy(&text)).map(|it| (Arc::new(it), false)));
             continue;
         }
         let name = full_name(name, &mime);
@@ -397,7 +393,7 @@ fn plain(body: &mut dyn Read, name: &str, size: Option<u64>) -> Taken {
 
 /// POST /<key>/share: a form with files in it, or a file as the whole body. A shortcut can do no
 /// better than one request per file, so there is no resuming here.
-pub fn share(mut req: Request, sh: &Shared, query: &str) {
+pub fn share(mut req: Request, sh: &Shared, query: &str, who: &Caller) {
     let l = language(&req);
     let mime = req
         .headers()
@@ -407,7 +403,7 @@ pub fn share(mut req: Request, sh: &Shared, query: &str) {
         .unwrap_or_default();
     let size = req.body_length().map(|n| n as u64);
     let name = query.split('&').find_map(|p| p.strip_prefix("name=")).map(percent_decode);
-    let mut watch = popup::Watch::new(size);
+    let mut watch = popup::Watch::new(size, &who.name());
     let id = watch.id();
     let named = |name: &str| popup::name(&id, name);
     let mut body = Counted { from: req.as_reader(), read: 0, watch: &mut watch };
@@ -436,8 +432,8 @@ pub fn share(mut req: Request, sh: &Shared, query: &str) {
         Ok(items) if items.is_empty() => reply(req, 400, "empty"),
         Ok(items) => {
             sh.touch();
-            for item in items {
-                tray::arrived(item, 0);
+            for (item, same) in items {
+                tray::arrived(News::new(item, who, same), 0);
             }
             reply(req, 200, page::saved_on_pc(l));
         }

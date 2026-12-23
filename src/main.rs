@@ -4,22 +4,29 @@
 // The other way round, a page on the phone sends photos and files to this PC.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod check;
 mod convert;
+mod devices;
 mod direct;
 mod history;
+mod outbox;
 mod page;
 mod paste;
 mod popup;
 mod receive;
+mod seen;
 mod settings;
 mod setup;
+mod shot;
 mod theme;
 mod thumb;
+mod toast;
 mod tray;
 mod ui;
 mod update;
 mod zip;
 
+use devices::Device;
 use eframe::egui;
 use std::collections::hash_map::RandomState;
 use std::fs::File;
@@ -161,6 +168,67 @@ struct Progress {
     last_received: Option<Instant>,
     /// Bytes of the files that come after the one being sent, as the phone reports them.
     phone_left: u64,
+
+    /// Several people fetch the same files: each has a progress of their own in `people`, and
+    /// `files` stays as it is.
+    group: bool,
+    people: Vec<Person>,
+}
+
+/// One phone among several, told apart by its address on the network.
+struct Person {
+    ip: IpAddr,
+    kind: &'static str,
+    files: Vec<FileState>,
+    active: usize,
+}
+
+impl Progress {
+    fn person(&self, who: Option<IpAddr>) -> Option<usize> {
+        if !self.group {
+            return None;
+        }
+        self.people.iter().position(|p| Some(p.ip) == who)
+    }
+
+    fn meet(&mut self, who: Option<IpAddr>, kind: &'static str) {
+        if let Some(ip) = who.filter(|_| self.group && self.person(who).is_none()) {
+            self.people.push(Person { ip, kind, files: Vec::new(), active: 0 });
+        }
+    }
+
+    /// Where file `i` stands for this phone.
+    fn file(&mut self, who: Option<IpAddr>, i: usize) -> &mut FileState {
+        match self.person(who) {
+            Some(n) => {
+                let files = &mut self.people[n].files;
+                if files.len() <= i {
+                    files.resize(i + 1, FileState::default());
+                }
+                &mut files[i]
+            }
+            None => &mut self.files[i],
+        }
+    }
+
+    /// A download of this phone begins, or is over.
+    fn active(&mut self, who: Option<IpAddr>, begins: bool) {
+        let change = |n: &mut usize| if begins { *n += 1 } else { *n = n.saturating_sub(1) };
+        change(&mut self.active);
+        if let Some(n) = self.person(who) {
+            change(&mut self.people[n].active);
+        }
+    }
+
+    /// Begins or ends sending to several people, everything still to be sent.
+    fn set_group(&mut self, on: bool) {
+        self.group = on;
+        self.people.clear();
+        self.last_byte = None;
+        for f in &mut self.files {
+            (f.sent, f.done) = (0, false);
+        }
+    }
 }
 
 struct Shared {
@@ -173,9 +241,13 @@ struct Shared {
     fixed_port: u16,
     /// The server of the icon next to the clock, which only receives; see direct.rs.
     direct: bool,
+    /// Files that are gone from the list once a phone has them; see outbox.rs.
+    once: bool,
     server: Mutex<Option<Arc<Server>>>,
     /// Whether the window is open for files from the phone.
     receiving: AtomicBool,
+    /// The connection check, while the window shows it.
+    check: Mutex<Option<check::Report>>,
     /// Home network address (None when the PC has no LAN route).
     lan: Option<IpAddr>,
     /// Tailscale address, reachable from the iPhone on any network while Tailscale is on.
@@ -199,15 +271,17 @@ impl Shared {
             port: AtomicU16::new(0),
             fixed_port: 0,
             direct: false,
+            once: false,
             server: Mutex::new(None),
             receiving: AtomicBool::new(false),
+            check: Mutex::new(None),
             lan,
             tailscale,
         }
     }
 
-    fn direct(token: String, fixed_port: u16) -> Shared {
-        Shared { token, fixed_port, direct: true, receiving: AtomicBool::new(true), ..Shared::new(None, None) }
+    fn direct(fixed_port: u16) -> Shared {
+        Shared { fixed_port, direct: true, receiving: AtomicBool::new(true), ..Shared::new(None, None) }
     }
 
     fn running(&self) -> bool {
@@ -271,10 +345,17 @@ impl Shared {
             .collect()
     }
 
-    /// The ones the phone gets to see.
-    fn ready(&self) -> Vec<(usize, Arc<Item>, FileState)> {
+    /// The ones the phone gets to see, and how far it is with them.
+    fn ready(&self, who: Option<IpAddr>) -> Vec<(usize, Arc<Item>, FileState)> {
         let mut live = self.live();
         live.retain(|(_, _, f)| f.making.is_none());
+        let p = self.progress.lock().unwrap();
+        if let Some(person) = p.person(who).map(|n| &p.people[n]) {
+            for (i, _, f) in &mut live {
+                let own = person.files.get(*i).copied().unwrap_or_default();
+                (f.sent, f.done) = (own.sent, own.done);
+            }
+        }
         live
     }
 
@@ -499,46 +580,160 @@ fn respond_page(req: Request, html: String) {
     let _ = req.respond(resp);
 }
 
-fn handle(req: Request, sh: &Arc<Shared>) {
+/// Who is asking, and where.
+struct Caller {
+    /// What the addresses on a page start with: "/<token>".
+    base: String,
+    ip: Option<IpAddr>,
+    /// Set on the lasting address.
+    device: Option<Device>,
+}
+
+impl Caller {
+    /// For the notification: "the iPhone", or the name it was given.
+    fn name(&self) -> String {
+        devices::called(self.device.as_ref().map_or("", |d| &d.name))
+    }
+}
+
+fn field<'a>(req: &'a Request, name: &'static str) -> Option<&'a str> {
+    req.headers().iter().find(|h| h.field.equiv(name)).map(|h| h.value.as_str())
+}
+
+/// What kind of phone this is, as far as it says.
+fn kind(req: &Request) -> &'static str {
+    let agent = field(req, "User-Agent").unwrap_or("");
+    let has = |s: &str| agent.contains(s);
+    match () {
+        // An iPad calls itself a Mac.
+        _ if has("iPad") || has("Macintosh") => "iPad",
+        _ if has("Android") => "Android",
+        _ if has("Windows") => "PC",
+        _ => "iPhone",
+    }
+}
+
+fn plain(status: u16, body: String) -> Response<io::Cursor<Vec<u8>>> {
+    Response::from_string(body)
+        .with_status_code(status)
+        .with_header(header("Content-Type", "text/plain; charset=utf-8"))
+        .with_header(header("Cache-Control", "no-store"))
+}
+
+fn handle(mut req: Request, sh: &Arc<Shared>) {
     // tiny_http reads what is left of a body into one buffer of that size when a request is
     // dropped, so a huge announced size could take the app down. The page never sends one.
     let url = req.url().to_string();
     let (path, query) = url.split_once('?').unwrap_or((&url, ""));
     let mut parts = path.trim_start_matches('/').split('/');
-    let known = parts.next() == Some(sh.token.as_str());
-    let (what, which) = (parts.next(), parts.next());
+    let key = parts.next().unwrap_or("").to_string();
+    let (what, which, more) = (parts.next(), parts.next(), parts.next());
+
+    let device = if !sh.direct {
+        None
+    } else if what == Some("pair") && *req.method() == Method::Get {
+        devices::join(&key, kind(&req))
+    } else {
+        devices::find(&key)
+    };
+    let known = if sh.direct { device.is_some() } else { key == sh.token };
+    let mut who = Caller { base: format!("/{key}"), ip: req.remote_addr().map(|a| a.ip()), device };
 
     // From the share menu: whole files, read in small pieces.
     if known && sh.direct && what == Some("share") && *req.method() == Method::Post {
-        return direct::share(req, sh, query);
+        return direct::share(req, sh, query, &who);
     }
     if req.body_length().is_some_and(|n| n > receive::MAX_PIECE) {
         std::mem::forget(req);
         return;
     }
-    // The permanent address is only good for sending to this PC.
-    if !known || (sh.direct && !matches!(what, Some("pair" | "ping" | "r" | "up" | "say" | "shortcut"))) {
+    if !known {
         return not_found(req);
     }
+    let l = language(&req);
+    if sh.direct {
+        match what {
+            Some("pair") => {
+                // The host the phone used, 100.64.0.0/10 being Tailscale's.
+                let tailscale = field(&req, "Host")
+                    .and_then(|h| h.split(':').next()?.parse::<Ipv4Addr>().ok())
+                    .is_some_and(is_tailscale);
+                let html = page::pair(sh, l, &who, tailscale);
+                return respond_page(req, html);
+            }
+            // The pairing page tries out the PC's name with this, from its numeric address.
+            Some("ping") => {
+                let resp = Response::empty(204)
+                    .with_header(header("Access-Control-Allow-Origin", "*"))
+                    .with_header(header("Cache-Control", "no-store"));
+                let _ = req.respond(resp);
+                return;
+            }
+            Some("name") if *req.method() == Method::Post => {
+                let mut name = String::new();
+                let _ = req.as_reader().take(400).read_to_string(&mut name);
+                let resp = match devices::rename(&key, &name) {
+                    Some(device) => plain(200, device.name),
+                    None => plain(400, String::new()),
+                };
+                let _ = req.respond(resp);
+                return;
+            }
+            Some("pc") => {
+                let html = page::from_pc(l, &who, field(&req, "Host").unwrap_or(""));
+                return respond_page(req, html);
+            }
+            Some("clip") => return direct::clipboard(req),
+            // The files left for the phone, under an address of this run.
+            Some("box") if settings::on(settings::OUTBOX) => {
+                let (files, run) = outbox::shared();
+                // A shortcut can keep "/<key>/box/list"; the page's links hold the run.
+                let (what, which) = match which {
+                    Some(r) if r == run => (more, parts.next()),
+                    None | Some("" | "list") => {
+                        outbox::refresh();
+                        (which, None)
+                    }
+                    _ => return not_found(req),
+                };
+                who.base = format!("/{key}/box/{run}");
+                serve_files(req, files, &who, what, which);
+                return outbox::sweep();
+            }
+            Some("r" | "up" | "say") => {}
+            Some("shortcut") => return serve_files(req, sh, &who, what, None),
+            // The permanent address is good for nothing else.
+            _ => return not_found(req),
+        }
+    }
     match (what, which) {
-        (Some("pair"), _) if sh.direct => {
-            // The host the phone used, 100.64.0.0/10 being Tailscale's.
-            let tailscale = req
-                .headers()
-                .iter()
-                .find(|h| h.field.equiv("Host"))
-                .and_then(|h| h.value.as_str().split(':').next()?.parse::<Ipv4Addr>().ok())
-                .is_some_and(is_tailscale);
-            let html = page::pair(sh, language(&req), tailscale);
+        // From the phone to this PC, only while the window is open for it.
+        (Some("r"), _) if sh.receiving.load(Ordering::Relaxed) => {
+            sh.touch();
+            sh.progress.lock().unwrap().phone_seen = true;
+            let html = page::send(sh, l, &who);
             respond_page(req, html);
         }
-        // The pairing page tries out the PC's name with this, from its numeric address.
-        (Some("ping"), _) if sh.direct => {
-            let resp = Response::empty(204)
-                .with_header(header("Access-Control-Allow-Origin", "*"))
-                .with_header(header("Cache-Control", "no-store"));
-            let _ = req.respond(resp);
+        (Some(to @ ("up" | "say")), _) if *req.method() == Method::Post => {
+            if sh.receiving.load(Ordering::Relaxed) {
+                if to == "up" { receive::upload(req, sh, query, &who) } else { direct::say(req, sh, query, &who) }
+            } else {
+                let _ = req.respond(Response::from_string("closed").with_status_code(403));
+            }
         }
+        (Some("test"), _) => check::serve(req, sh, l, &who, which),
+        _ => serve_files(req, sh, &who, what, which),
+    }
+}
+
+/// Files and text from this PC: the page, the downloads, and what the shortcut asks for.
+fn serve_files(req: Request, sh: &Arc<Shared>, who: &Caller, what: Option<&str>, which: Option<&str>) {
+    let base = &who.base;
+    let ip = who.ip;
+    if matches!(what, None | Some("" | "go" | "list" | "d" | "zip")) {
+        sh.progress.lock().unwrap().meet(ip, kind(&req));
+    }
+    match (what, which) {
         (None, _) | (Some(""), _) => {
             {
                 let mut p = sh.progress.lock().unwrap();
@@ -546,7 +741,7 @@ fn handle(req: Request, sh: &Arc<Shared>) {
                 p.via_shortcut = false;
                 p.last = Some(Instant::now());
             }
-            let html = page::download(sh, language(&req));
+            let html = page::download(sh, language(&req), who);
             respond_page(req, html);
         }
         // The QR of a single link: straight to where it leads.
@@ -560,7 +755,7 @@ fn handle(req: Request, sh: &Arc<Shared>) {
                 .with_header(header("Location", &ascii_url(&link)))
                 .with_header(header("Cache-Control", "no-store"));
             if req.respond(resp).is_ok() && real {
-                text_received(sh, i);
+                text_received(sh, ip, i);
             }
         }
         // The page says a text was copied or a link opened.
@@ -568,22 +763,8 @@ fn handle(req: Request, sh: &Arc<Shared>) {
             let Some(i) = i.parse().ok().filter(|i| sh.item(*i).is_some_and(|it| it.text.is_some())) else {
                 return not_found(req);
             };
-            text_received(sh, i);
+            text_received(sh, ip, i);
             let _ = req.respond(Response::empty(204));
-        }
-        // From the phone to this PC, only while the window is open for it.
-        (Some("r"), _) if sh.receiving.load(Ordering::Relaxed) => {
-            sh.touch();
-            sh.progress.lock().unwrap().phone_seen = true;
-            let html = page::send(sh, language(&req));
-            respond_page(req, html);
-        }
-        (Some(to @ ("up" | "say")), _) if *req.method() == Method::Post => {
-            if sh.receiving.load(Ordering::Relaxed) {
-                if to == "up" { receive::upload(req, sh, query) } else { direct::say(req, sh, query) }
-            } else {
-                let _ = req.respond(Response::from_string("closed").with_status_code(403));
-            }
         }
         // For the iPhone shortcut: one download URL per line, photos and videos only.
         (Some("list"), _) => {
@@ -594,39 +775,29 @@ fn handle(req: Request, sh: &Arc<Shared>) {
                 p.last = Some(Instant::now());
             }
             // Answer with the same address the phone reached us on (home Wi-Fi or Tailscale).
-            let host = req
-                .headers()
-                .iter()
-                .find(|h| h.field.equiv("Host"))
-                .map(|h| h.value.as_str().to_string())
+            let host = field(&req, "Host")
+                .map(String::from)
                 .unwrap_or_else(|| format!("127.0.0.1:{}", sh.port.load(Ordering::Relaxed)));
-            let mut photos = sh.ready();
-            photos.retain(|(_, it, _)| it.photos_ok());
+            let mut photos = sh.ready(ip);
+            photos.retain(|(_, it, f)| it.photos_ok() && !(sh.once && f.done));
             // A second scan only gets what is still missing, so Photos has no duplicates.
             if photos.iter().any(|(_, _, f)| !f.done) {
                 photos.retain(|(_, _, f)| !f.done);
             }
-            let body = photos
-                .iter()
-                .map(|(i, _, _)| format!("http://{host}/{}/d/{i}", sh.token))
-                .collect::<Vec<_>>()
-                .join("\n");
-            let resp = Response::from_string(body)
-                .with_header(header("Content-Type", "text/plain; charset=utf-8"))
-                .with_header(header("Cache-Control", "no-store"));
-            let _ = req.respond(resp);
+            let body = photos.iter().map(|(i, _, _)| format!("http://{host}{base}/d/{i}")).collect::<Vec<_>>().join("\n");
+            let _ = req.respond(plain(200, body));
         }
         // For the page: "<done> <total> <active> <begun but not finished>", polled during downloads.
         (Some("status"), _) => {
-            let mut live = sh.ready();
+            let mut live = sh.ready(ip);
             live.retain(|(_, it, _)| it.text.is_none());
             let done = live.iter().filter(|(_, _, f)| f.done).count();
             let begun = live.iter().filter(|(_, _, f)| !f.done && f.sent > 0).count();
-            let body = format!("{done} {} {} {begun}", live.len(), sh.progress.lock().unwrap().active);
-            let resp = Response::from_string(body)
-                .with_header(header("Content-Type", "text/plain"))
-                .with_header(header("Cache-Control", "no-store"));
-            let _ = req.respond(resp);
+            let active = {
+                let p = sh.progress.lock().unwrap();
+                p.person(ip).map_or(p.active, |i| p.people[i].active)
+            };
+            let _ = req.respond(plain(200, format!("{done} {} {active} {begun}", live.len())));
         }
         (Some("shortcut"), _) => {
             sh.touch();
@@ -643,27 +814,29 @@ fn handle(req: Request, sh: &Arc<Shared>) {
                 ));
             let _ = req.respond(resp);
         }
-        (Some("zip"), _) => zip::serve(req, sh),
-        (Some("d"), Some(i)) => serve(req, sh, i, true),
-        (Some("v"), Some(i)) => serve(req, sh, i, false),
+        (Some("zip"), _) => zip::serve(req, sh, ip),
+        (Some("d"), Some(i)) => serve(req, sh, ip, i, true),
+        (Some("v"), Some(i)) => serve(req, sh, ip, i, false),
         _ => not_found(req),
     }
 }
 
-fn text_received(sh: &Shared, i: usize) {
+fn text_received(sh: &Shared, who: Option<IpAddr>, i: usize) {
     let Some(size) = sh.item(i).map(|it| it.size) else { return };
     let mut p = sh.progress.lock().unwrap();
     p.phone_seen = true;
     p.via_shortcut = false;
     p.last = Some(Instant::now());
-    p.files[i].done = true;
-    p.files[i].sent = size;
+    let f = p.file(who, i);
+    f.done = true;
+    f.sent = size;
 }
 
 /// Counts bytes as they go out so the window can show progress.
 struct Counting {
     inner: io::Take<File>,
     shared: Arc<Shared>,
+    who: Option<IpAddr>,
     idx: usize,
     /// Offset in the file of the next byte.
     pos: u64,
@@ -688,7 +861,7 @@ impl Read for Counting {
                 p.sent += n as u64;
                 p.last_byte = Some(now);
                 if self.joined {
-                    let f = &mut p.files[self.idx];
+                    let f = p.file(self.who, self.idx);
                     f.sent = f.sent.max(self.pos);
                 }
             }
@@ -702,17 +875,16 @@ const IF_RANGE: &str = "If-Range";
 /// What the phone asks for: first byte, last byte, status, and whether it carries on with a
 /// download it has the beginning of.
 fn wanted(req: &Request, tag: &str, size: u64) -> (u64, u64, u16, bool) {
-    let field = |name: &'static str| req.headers().iter().find(|h| h.field.equiv(name)).map(|h| h.value.as_str());
-    let range = field("Range")
-        .filter(|_| field(IF_RANGE).is_none_or(|t| t.trim() == tag))
+    let range = field(req, "Range")
+        .filter(|_| field(req, IF_RANGE).is_none_or(|t| t.trim() == tag))
         .and_then(|value| parse_range(value, size));
     match range {
-        Some((s, e)) => (s, e, 206, field(IF_RANGE).is_some()),
+        Some((s, e)) => (s, e, 206, field(req, IF_RANGE).is_some()),
         None => (0, size.saturating_sub(1), 200, false),
     }
 }
 
-fn serve(req: Request, sh: &Arc<Shared>, idx: &str, attachment: bool) {
+fn serve(req: Request, sh: &Arc<Shared>, who: Option<IpAddr>, idx: &str, attachment: bool) {
     let Some((i, item)) = idx.parse::<usize>().ok().and_then(|i| sh.item(i).map(|it| (i, it))).filter(|(_, it)| it.text.is_none())
     else {
         return not_found(req);
@@ -759,7 +931,7 @@ fn serve(req: Request, sh: &Arc<Shared>, idx: &str, attachment: bool) {
     // end of the file and leaves no gap before it.
     let (joined, completes) = {
         let mut p = sh.progress.lock().unwrap();
-        let f = &mut p.files[i];
+        let f = p.file(who, i);
         // With If-Range the phone is carrying on with bytes it already has.
         let joined = start <= f.sent || resumes;
         let completes = joined && start + len == size;
@@ -773,20 +945,21 @@ fn serve(req: Request, sh: &Arc<Shared>, idx: &str, attachment: bool) {
     };
     let reached = Arc::new(AtomicU64::new(start));
     let reader =
-        Counting { inner: file.take(len), shared: sh.clone(), idx: i, pos: start, track, joined, reached: reached.clone() };
-    sh.progress.lock().unwrap().active += 1;
+        Counting { inner: file.take(len), shared: sh.clone(), who, idx: i, pos: start, track, joined, reached: reached.clone() };
+    sh.progress.lock().unwrap().active(who, true);
     // Never in chunks: with its length known, Safari can show the progress and resume it.
     let ok = req
         .respond(Response::new(StatusCode(status), headers, reader, Some(len as usize), None).with_chunked_threshold(usize::MAX))
         .is_ok();
 
     let mut p = sh.progress.lock().unwrap();
-    p.active -= 1;
+    p.active(who, false);
     p.last = Some(Instant::now());
     // `ok` alone is not enough: tiny_http also reports success when the phone hangs up halfway.
     if ok && track && completes && reached.load(Ordering::Relaxed) == size {
-        p.files[i].done = true;
-        p.files[i].sent = size;
+        let f = p.file(who, i);
+        f.done = true;
+        f.sent = size;
         drop(p);
         history::add(&[item.original().to_path_buf()]);
     }

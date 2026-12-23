@@ -7,7 +7,7 @@
 //! timer follows the mouse, and near the icon a small card appears over it to drop on.
 
 use crate::paste::{self, dropped_files};
-use crate::{Item, direct, popup, receive};
+use crate::{Caller, Item, direct, popup, receive, settings, shot, toast, ui};
 use std::cell::{Cell, RefCell};
 use std::io::{Read, Write};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
@@ -31,8 +31,9 @@ use windows::Win32::UI::HiDpi::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON};
 use windows::Win32::UI::Shell::{
-    DragAcceptFiles, DragFinish, HDROP, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIIF_NONE, NIM_ADD, NIM_DELETE,
-    NIM_MODIFY, NIM_SETVERSION, NIN_BALLOONUSERCLICK, NOTIFYICON_VERSION_4, NOTIFYICONDATAW, NOTIFYICONIDENTIFIER, NIN_SELECT, Shell_NotifyIconGetRect,
+    DragAcceptFiles, DragFinish, FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_SILENT, FOF_WANTNUKEWARNING, HDROP, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIIF_NONE, NIM_ADD, NIM_DELETE,
+    NIM_MODIFY, NIM_SETVERSION, NIN_BALLOONUSERCLICK, NOTIFYICON_VERSION_4, NOTIFYICONDATAW, NOTIFYICONIDENTIFIER, NIN_SELECT, SHFILEOPSTRUCTW,
+    SHFileOperationW, Shell_NotifyIconGetRect,
     Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -41,7 +42,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     KillTimer, LR_DEFAULTCOLOR, LoadImageW, GetSystemMetrics, MF_SEPARATOR, MF_STRING, MSG, PostMessageW, PostQuitMessage,
     RegisterClassW, RegisterWindowMessageW, SM_CXSMICON, SW_HIDE, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetForegroundWindow,
     SetMenuDefaultItem, SetTimer, SetWindowPos, ShowWindow, TPM_BOTTOMALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TrackPopupMenu,
-    WINEVENT_OUTOFCONTEXT, WM_APP, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY, WM_DROPFILES, WM_PAINT, WM_TIMER, WNDCLASSW,
+    WINEVENT_OUTOFCONTEXT, WM_APP, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY, WM_DROPFILES, WM_HOTKEY, WM_PAINT, WM_TIMER, WNDCLASSW,
     WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::{HSTRING, PCWSTR, w};
@@ -59,6 +60,10 @@ const WM_RELOAD: u32 = WM_APP + 2;
 const WM_ARRIVED: u32 = WM_APP + 3;
 /// Files began to come in: popup.rs wants its timer.
 const WM_MOVING: u32 = WM_APP + 4;
+/// Something is in `CLICKS`.
+const WM_CLICKED: u32 = WM_APP + 5;
+/// Asks for a screenshot.
+const WM_SHOT: u32 = WM_APP + 6;
 const FOLLOW: usize = 1;
 /// Tries the port again.
 const RETRY: usize = 2;
@@ -127,40 +132,130 @@ pub fn reload() {
 
 /// The icon's window, for the server's threads.
 static WINDOW: AtomicIsize = AtomicIsize::new(0);
-static NEWS: Mutex<Vec<Arc<Item>>> = Mutex::new(Vec::new());
+static NEWS: Mutex<Vec<News>> = Mutex::new(Vec::new());
+/// Buttons pressed in a notification.
+static CLICKS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// A file or a text that came in without a window open.
+#[derive(Clone)]
+pub struct News {
+    item: Arc<Item>,
+    /// "the iPhone", or the name it was given.
+    from: String,
+    /// The file was on this PC already.
+    same: bool,
+    /// What was done with a text by itself.
+    seen: bool,
+    opened: bool,
+    copied: bool,
+}
+
+impl News {
+    pub fn new(item: Arc<Item>, who: &Caller, same: bool) -> News {
+        News { item, from: who.name(), same, seen: false, opened: false, copied: false }
+    }
+}
 
 /// A file was saved or a text came in; `left` bytes are still to follow.
-pub fn arrived(item: Arc<Item>, left: u64) {
-    NEWS.lock().unwrap().push(item);
-    let window = HWND(WINDOW.load(Ordering::Relaxed) as _);
-    unsafe {
-        let _ = PostMessageW(Some(window), WM_ARRIVED, WPARAM(left.min(1) as usize), LPARAM(0));
-    }
+pub fn arrived(news: News, left: u64) {
+    NEWS.lock().unwrap().push(news);
+    post(WM_ARRIVED, left.min(1) as usize);
 }
 
 /// Starts the timer of the card that shows files coming in.
 pub fn moving() {
+    post(WM_MOVING, 0);
+}
+
+fn post(message: u32, value: usize) {
     let window = HWND(WINDOW.load(Ordering::Relaxed) as _);
     unsafe {
-        let _ = PostMessageW(Some(window), WM_MOVING, WPARAM(0), LPARAM(0));
+        let _ = PostMessageW(Some(window), message, WPARAM(value), LPARAM(0));
+    }
+}
+
+/// Texts are of use at once: a link may open by itself, and with a shared clipboard the text is
+/// on it before the notification shows.
+fn use_texts(window: HWND) {
+    let share = settings::on(settings::CLIPBOARD);
+    let mut last = None;
+    for news in NEWS.lock().unwrap().iter_mut().filter(|n| !n.seen) {
+        news.seen = true;
+        if let Some(text) = &news.item.text {
+            news.opened = receive::open_if_wanted(&news.item);
+            news.copied = share;
+            last = Some(text.clone());
+        }
+    }
+    if let Some(text) = last.filter(|_| share) {
+        paste::copy(window, &text);
     }
 }
 
 fn tell(window: HWND) {
     let news = std::mem::take(&mut *NEWS.lock().unwrap());
     let Some(last) = news.last().cloned() else { return };
-    let files = news.iter().filter(|it| it.text.is_none()).count();
-    let (title, text) = match (&last.text, files) {
-        (Some(_), 0) if last.link.is_some() => ("Link from the iPhone".into(), format!("{}\nClick to copy", last.name)),
-        (Some(_), 0) => ("Text from the iPhone".into(), format!("{}\nClick to copy", last.name)),
-        (_, 1) => ("Saved from the iPhone".into(), news.iter().find(|it| it.text.is_none()).unwrap().name.clone()),
-        (_, n) => (format!("{n} files saved from the iPhone"), "Click to show them".to_string()),
+    let files: Vec<&News> = news.iter().filter(|n| n.item.text.is_none()).collect();
+    let from = &last.from;
+    let id = TRAY.with(|t| t.told_number.replace(t.told_number.get() + 1));
+    let word = |verb: &str| format!("{id}:{verb}");
+    let mut buttons = Vec::new();
+    let (title, text) = if files.is_empty() {
+        buttons.push(("Copy", word("copy")));
+        if last.item.link.is_some() {
+            buttons.push(("Open", word("open")));
+        }
+        let title = match (last.item.link.is_some(), last.opened, last.copied) {
+            (true, true, _) => format!("Link opened, from {from}"),
+            (true, _, true) => format!("Link copied, from {from}"),
+            (true, ..) => format!("Link from {from}"),
+            (_, _, true) => format!("Text copied, from {from}"),
+            _ => format!("Text from {from}"),
+        };
+        (title, last.item.name.clone())
+    } else {
+        let same = files.iter().filter(|n| n.same).count();
+        match &files[..] {
+            // Opening is for things to look at, not for programs.
+            [one] if one.item.mime != "application/octet-stream" => buttons.push(("Open", word("open"))),
+            _ => buttons.push(("Show", word("show"))),
+        }
+        buttons.push(("Copy", word("copy")));
+        // Never something that was here before.
+        if same == 0 {
+            buttons.push(("Delete", word("delete")));
+        }
+        let title = match (files.len(), same) {
+            (1, 1) => "On this PC already".to_string(),
+            (1, _) => format!("Saved from {from}"),
+            (n, same) if n == same => format!("{n} files, all on this PC already"),
+            (n, 0) => format!("{n} files saved from {from}"),
+            (n, same) => format!("{} files saved from {from}, {same} were here already", n - same),
+        };
+        let more = if files.len() > 1 { format!(" and {} more", files.len() - 1) } else { String::new() };
+        (title, format!("{}{more}", files[0].item.name))
     };
-    if let Some(text) = news.iter().rev().find(|it| it.text.is_some()) {
-        TRAY.with(|t| *t.last_text.borrow_mut() = Some(text.clone()));
+    TRAY.with(|t| {
+        if let Some(text) = news.iter().rev().find(|n| n.item.text.is_some()) {
+            *t.last_text.borrow_mut() = Some(text.item.clone());
+        }
+        let mut told = t.told.borrow_mut();
+        told.push((id, news.clone()));
+        if told.len() > 20 {
+            told.remove(0);
+        }
+    });
+    let shown = toast::show(&title, &text, &word("body"), &buttons, |word| {
+        CLICKS.lock().unwrap().push(word);
+        post(WM_CLICKED, 0);
+    });
+    if shown.is_err() {
+        balloon(window, &title, &text);
     }
-    let shown = news.iter().rev().find(|it| it.text.is_none()).cloned().unwrap_or(last);
-    TRAY.with(|t| *t.told.borrow_mut() = Some(shown));
+}
+
+/// The plain kind of notification, without buttons.
+fn balloon(window: HWND, title: &str, text: &str) {
     let mut data = icon_data(window);
     data.uFlags = NIF_INFO;
     data.dwInfoFlags = NIIF_NONE;
@@ -170,19 +265,50 @@ fn tell(window: HWND) {
             *to = c;
         }
     };
-    fill(&mut data.szInfoTitle, &title);
-    fill(&mut data.szInfo, &text);
+    fill(&mut data.szInfoTitle, title);
+    fill(&mut data.szInfo, text);
     let _ = unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) };
 }
 
-/// The message was clicked.
-fn show_news(window: HWND) {
-    let Some(item) = TRAY.with(|t| t.told.borrow().clone()) else { return };
-    match &item.text {
-        Some(text) => {
+/// A click on a notification: "<number>:<what>".
+fn clicked(window: HWND, word: &str) {
+    let Some((id, verb)) = word.split_once(':') else { return };
+    let news = TRAY.with(|t| t.told.borrow().iter().find(|(n, _)| n.to_string() == id).map(|(_, news)| news.clone()));
+    let Some(news) = news else { return };
+    let files: Vec<PathBuf> = news.iter().filter(|n| n.item.text.is_none()).map(|n| n.item.path.clone()).collect();
+    let text = news.iter().rev().map(|n| &*n.item).find(|it| it.text.is_some());
+    match (verb, files.last(), text) {
+        ("open", Some(file), _) => ui::open_link(&file.to_string_lossy()),
+        ("open", None, Some(Item { link: Some(link), .. })) => ui::open_link(link),
+        ("copy", Some(_), _) => {
+            paste::copy_files(window, &files);
+        }
+        ("delete", Some(_), _) => recycle(&files),
+        ("body" | "show", Some(file), _) => receive::show_in_explorer(Some(file)),
+        (_, None, Some(Item { text: Some(text), .. })) => {
             paste::copy(window, text);
         }
-        None => receive::show_in_explorer(Some(&item.path)),
+        _ => {}
+    }
+}
+
+/// To the Recycle Bin. Where there is none, Windows asks first.
+fn recycle(files: &[PathBuf]) {
+    let names: Vec<u16> = files.iter().flat_map(|f| f.as_os_str().encode_wide().chain([0])).chain([0]).collect();
+    std::thread::spawn(move || unsafe {
+        let mut task = SHFILEOPSTRUCTW {
+            wFunc: FO_DELETE,
+            pFrom: PCWSTR(names.as_ptr()),
+            fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_WANTNUKEWARNING | FOF_SILENT).0 as u16,
+            ..Default::default()
+        };
+        let _ = SHFileOperationW(&mut task);
+    });
+}
+
+fn listen_for_key(window: HWND) {
+    if !shot::listen(window) {
+        balloon(window, "Ctrl+Alt+S is taken", "Another app uses it. The icon's menu has the screenshot too.");
     }
 }
 
@@ -205,7 +331,7 @@ fn open(arg: &str) {
 }
 
 /// Hands the files over through stdin: a command line holds only 32,767 characters.
-fn open_with(files: &[PathBuf]) {
+pub fn open_with(files: &[PathBuf]) {
     let mut data = Vec::new();
     for file in files {
         data.extend(file.as_os_str().encode_wide().chain([0]).flat_map(u16::to_le_bytes));
@@ -239,8 +365,9 @@ struct Tray {
     shown: Cell<bool>,
     /// Timer ticks since the mouse button was let go.
     released: Cell<u32>,
-    /// What the last message was about.
-    told: RefCell<Option<Arc<Item>>>,
+    /// What the last notifications were about, each with its number.
+    told: RefCell<Vec<(u32, Vec<News>)>>,
+    told_number: Cell<u32>,
     last_text: RefCell<Option<Arc<Item>>>,
 }
 
@@ -320,6 +447,8 @@ pub fn run() {
         WINDOW.store(window.0 as isize, Ordering::Relaxed);
         add_icon(window);
         start_server(window);
+        listen_for_key(window);
+        toast::forget();
         // Mouse captures are rare (a click, a drag), so nothing runs while the PC is just used.
         SetWinEventHook(
             EVENT_SYSTEM_CAPTURESTART,
@@ -339,6 +468,7 @@ pub fn run() {
         }
         let _ = Shell_NotifyIconW(NIM_DELETE, &icon_data(window));
         direct::stop();
+        toast::forget();
     }
 }
 
@@ -457,6 +587,7 @@ fn menu(window: HWND, at: POINT) {
         let Ok(menu) = CreatePopupMenu() else { return };
         let _ = AppendMenuW(menu, MF_STRING, 1, w!("Send to iPhone"));
         let _ = AppendMenuW(menu, MF_STRING, 2, w!("Receive from iPhone"));
+        let _ = AppendMenuW(menu, MF_STRING, 5, w!("Screenshot to iPhone"));
         let text = TRAY.with(|t| t.last_text.borrow().clone());
         if text.is_some() {
             let _ = AppendMenuW(menu, MF_STRING, 4, w!("Copy the last text"));
@@ -471,6 +602,13 @@ fn menu(window: HWND, at: POINT) {
         match picked.0 {
             1 => open("--open"),
             2 => open("--receive"),
+            // After the menu has faded.
+            5 => {
+                std::thread::spawn(|| {
+                    std::thread::sleep(std::time::Duration::from_millis(250));
+                    post(WM_SHOT, 0);
+                });
+            }
             4 => {
                 if let Some(text) = text.as_ref().and_then(|it| it.text.as_deref()) {
                     paste::copy(window, text);
@@ -489,7 +627,10 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, wparam: WPARAM, lp
         match msg {
             WM_ICON => match lparam.0 as u32 & 0xFFFF {
                 NIN_SELECT | NIN_KEYSELECT => open("--open"),
-                NIN_BALLOONUSERCLICK => show_news(window),
+                NIN_BALLOONUSERCLICK => {
+                    let last = TRAY.with(|t| t.told.borrow().last().map(|(n, _)| format!("{n}:body")));
+                    clicked(window, &last.unwrap_or_default());
+                }
                 WM_CONTEXTMENU => {
                     let point = POINT { x: wparam.0 as i16 as i32, y: (wparam.0 >> 16) as i16 as i32 };
                     menu(window, point);
@@ -516,8 +657,18 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, wparam: WPARAM, lp
                     let _ = KillTimer(Some(window), MOVING);
                 }
             }
-            WM_RELOAD => start_server(window),
+            WM_RELOAD => {
+                start_server(window);
+                listen_for_key(window);
+            }
+            WM_CLICKED => {
+                for word in std::mem::take(&mut *CLICKS.lock().unwrap()) {
+                    clicked(window, &word);
+                }
+            }
+            WM_HOTKEY | WM_SHOT => shot::begin(),
             WM_ARRIVED => {
+                use_texts(window);
                 // More on the way: wait for it, but not forever.
                 SetTimer(Some(window), TELL, if wparam.0 > 0 { 20_000 } else { 1500 }, None);
             }

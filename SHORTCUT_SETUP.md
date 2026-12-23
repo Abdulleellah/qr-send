@@ -5,7 +5,7 @@ One-time setup. In **Photos** mode the QR runs this shortcut, which saves the ph
 ## The easy way: add the ready-made shortcut
 
 - **When installing:** after **Install**, the setup window shows a QR for it. Scan it, open the file, tap **Add Shortcut**.
-- **From the app:** in the Send to iPhone window, under the QR, click **No shortcut on the iPhone yet? Get it**. Scan the new QR, open the file, tap **Add Shortcut**. (The Safari download page has the same link.)
+- **From the app:** in the Send to iPhone window, under the QR, click **Get the shortcut**. Scan the new QR, open the file, tap **Add Shortcut**. (The Safari download page has the same link.)
 - **From GitHub:** download [`assets/Save from PC.shortcut`](assets/Save%20from%20PC.shortcut) on the iPhone and open it.
 
 Videos over 1 GB are left out of Photos mode: the shortcut holds the whole file in memory and iOS stops it. Send those with **Browser**.
@@ -50,3 +50,10 @@ The same shortcut, built by hand (Arabic iOS names in brackets):
 Photos may arrive as `From iPhone.jpg` and so on. To keep their own names, use Request Body **Form** instead, with a **File** field named `file` holding **Repeat Item**.
 
 The address belongs to one PC, and the app cannot fill it in: changing a signed shortcut breaks its signature, and iOS only adds signed ones. A shortcut holds each file in memory: send very large videos from the Home Screen page.
+
+## The clipboard (optional)
+
+With **⚙ → Share the clipboard** on, the Home Screen page shows what was copied on the PC, and text sent from that page goes onto the PC's clipboard. For a button that copies the PC's clipboard, tap **Copy the clipboard address** on the pairing page and build a shortcut with it:
+
+1. **Get Contents of URL** (إحضار المحتويات من) → paste the address, Method GET.
+2. **Copy to Clipboard** (نسخ إلى الحافظة) with its result.

@@ -139,6 +139,7 @@ pub fn uninstall(quiet: bool) {
         }
     }
     let _ = crate::tray::set_enabled(false);
+    crate::toast::unregister();
     close_other_instances();
     for link in links() {
         let _ = std::fs::remove_file(link);

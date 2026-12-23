@@ -3,11 +3,8 @@
 
 use crate::settings;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 
 const KEEP: usize = 30;
-
-static WRITING: Mutex<()> = Mutex::new(());
 
 fn file() -> Option<PathBuf> {
     Some(std::env::current_exe().ok()?.with_file_name("history.txt"))
@@ -20,7 +17,7 @@ fn read() -> Vec<PathBuf> {
 
 /// Puts files that just arrived on top.
 pub fn add(paths: &[PathBuf]) {
-    let _one = WRITING.lock().unwrap();
+    let _one = settings::lock();
     // Pasted screenshots are deleted when the window closes.
     let temporary = crate::paste::images_root();
     let new: Vec<PathBuf> = paths.iter().filter(|p| !p.starts_with(&temporary)).cloned().collect();
@@ -44,7 +41,7 @@ pub fn load() -> Vec<PathBuf> {
 }
 
 pub fn clear() {
-    let _one = WRITING.lock().unwrap();
+    let _one = settings::lock();
     if let Some(file) = file() {
         let _ = std::fs::remove_file(file);
     }

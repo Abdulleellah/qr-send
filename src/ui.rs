@@ -6,8 +6,8 @@ use crate::theme::{self, ACCENT, BG, CARD, CARD_HOVER, GREEN, LINE, MUTED, ORANG
 use crate::receive::{Incoming, State};
 use crate::update::{self, Check};
 use crate::{
-    CLOSE_AFTER_DONE, FileState, IDLE_TIMEOUT, Item, Qr, SHORTCUT_NAME, Shared, app_icon, convert, direct, error_box, history,
-    human, paste, percent_encode, receive, settings, thumb, tray,
+    CLOSE_AFTER_DONE, FileState, IDLE_TIMEOUT, Item, Qr, SHORTCUT_NAME, Shared, app_icon, check, convert, devices, direct, error_box,
+    history, human, outbox, paste, percent_encode, receive, settings, thumb, tray,
 };
 use eframe::egui::{self, Color32, RichText};
 use std::collections::{HashMap, VecDeque};
@@ -46,12 +46,14 @@ enum Mode {
     Receive,
     /// QR connects the iPhone, so that it can send without a QR from then on.
     Pair,
+    /// QR opens the page that measures the connection.
+    Check,
 }
 
 impl Mode {
     /// The Receive tab.
     fn incoming(self) -> bool {
-        matches!(self, Mode::Receive | Mode::Pair)
+        matches!(self, Mode::Receive | Mode::Pair | Mode::Check)
     }
 }
 
@@ -144,9 +146,16 @@ struct App {
     /// The text being written in the "Text or link" box, while it is open.
     typing: Option<String>,
     tray_on: bool,
-    heic_on: bool,
-    /// The lasting address, while sending without a QR is on.
-    direct: Option<direct::Address>,
+    /// A folder chosen in the dialog for received files.
+    picked_folder: Arc<Mutex<Option<PathBuf>>>,
+    /// The port of the lasting addresses, while sending without a QR is on.
+    direct: Option<u16>,
+    /// The key in the connecting QR.
+    invite: String,
+    /// Devices and files left for them, as last read, and when that was.
+    connected: (Vec<devices::Device>, Vec<PathBuf>, Instant),
+    /// Something that was just done, said once the list is empty.
+    notice: Option<String>,
     recent: Recent,
     /// The recent files are shown instead of the list.
     show_recent: bool,
@@ -198,8 +207,11 @@ impl App {
             thumbs: HashMap::new(),
             typing: None,
             tray_on: tray::enabled(),
-            heic_on: settings::on(settings::HEIC),
-            direct: direct::address().filter(|_| tray::enabled()),
+            picked_folder: Arc::default(),
+            direct: direct::port().filter(|_| tray::enabled()),
+            invite: String::new(),
+            connected: (devices::all(), outbox::list(), Instant::now()),
+            notice: None,
             recent: load_recent(),
             show_recent: false,
             copied: None,
@@ -227,6 +239,12 @@ impl App {
     fn set_mode(&mut self, mode: Mode) {
         if self.mode.incoming() != mode.incoming() {
             self.samples.clear(); // They count the other direction.
+        }
+        if (self.mode == Mode::Check) != (mode == Mode::Check) {
+            match mode {
+                Mode::Check => check::begin(&self.shared),
+                _ => *self.shared.check.lock().unwrap() = None,
+            }
         }
         self.mode = mode;
     }
@@ -259,13 +277,14 @@ impl App {
 
     /// The page that connects an iPhone, on the server of the icon next to the clock.
     fn pair_url(&self) -> Option<String> {
-        self.direct.as_ref().map(|a| format!("http://{}:{}/{}/pair", self.ip(), a.port, a.key))
+        self.direct.map(|port| format!("http://{}:{port}/{}/pair", self.ip(), self.invite))
     }
 
     fn qr_text(&self, files: &[FileRow]) -> String {
         match self.mode {
             Mode::Pair => self.pair_url().unwrap_or_default(),
             Mode::Receive => self.receive_url(),
+            Mode::Check => format!("{}/test", self.shared.base(self.ip())),
             // A single link needs no page: the scan opens it.
             Mode::Browser if let [(id, item, _)] = files && item.link.is_some() => {
                 format!("{}/go/{id}", self.shared.base(self.ip()))
@@ -310,7 +329,7 @@ impl App {
             response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, label));
             let on = self.mode == mode
                 || (mode == Mode::Photos && self.mode == Mode::GetShortcut)
-                || (mode == Mode::Receive && self.mode == Mode::Pair);
+                || (mode == Mode::Receive && self.mode.incoming());
             if on {
                 ui.painter().rect_filled(r, 11.0, ACCENT);
             } else if enabled && response.hovered() {
@@ -346,8 +365,15 @@ impl App {
         let making = snap.files.iter().any(|(_, _, f)| f.making.is_some());
         let (title, under) = match self.mode {
             Mode::Photos | Mode::Browser if making => ("Making the video smaller…", "Scan once it is ready"),
-            Mode::Pair => ("Scan to connect an iPhone", "Once per iPhone · the PC has to be on"),
+            Mode::Pair if self.connected.0.iter().any(|d| d.key == self.invite) => {
+                ("Connected", "Finish the steps on the iPhone")
+            }
+            Mode::Pair => ("Scan to connect an iPhone", "Once per iPhone or iPad · the PC has to be on"),
+            Mode::Check => ("Scan to check the connection", "Measures the speed, about 10 seconds"),
             Mode::GetShortcut => ("Add the shortcut, once", "Scan, open the file, tap Add Shortcut"),
+            Mode::Photos | Mode::Browser if self.shared.progress.lock().unwrap().group => {
+                ("Everyone can scan this", "The window stays open until you close it")
+            }
             Mode::Photos if snap.phone_seen => ("iPhone connected", "Scan again if nothing starts"),
             Mode::Photos => ("Scan with your iPhone", "Saves straight to Photos"),
             Mode::Browser => match &snap.files[..] {
@@ -366,9 +392,7 @@ impl App {
         ui.label(RichText::new(under).color(MUTED).small());
         match self.mode {
             Mode::Photos => {
-                if ui.link(RichText::new("No shortcut yet? Get it").small()).clicked() {
-                    self.set_mode(Mode::GetShortcut);
-                }
+                self.sending_links(ui, snap);
             }
             Mode::GetShortcut => {
                 if ui.link(RichText::new("Back to sending").small()).clicked() {
@@ -381,16 +405,72 @@ impl App {
                 }
             }
             Mode::Pair => self.pair_links(ui),
-            Mode::Browser => {}
+            Mode::Browser => self.sending_links(ui, snap),
+            Mode::Check => {
+                if ui.link(RichText::new("Back").small()).clicked() {
+                    self.set_mode(Mode::Receive);
+                }
+            }
         }
     }
 
+    /// "Get the shortcut · Several people · Leave for later", centred as one line.
+    fn sending_links(&mut self, ui: &mut egui::Ui, snap: &Snapshot) {
+        let group = self.shared.progress.lock().unwrap().group;
+        let can_leave = !group
+            && self.direct.is_some()
+            && settings_on(ui, settings::OUTBOX)
+            && snap.files.iter().any(|(_, it, f)| it.text.is_none() && f.making.is_none());
+        let mut links = Vec::new();
+        if self.mode == Mode::Photos {
+            links.push("Get the shortcut");
+        }
+        links.push(if group { "One person only" } else { "Several people" });
+        if can_leave {
+            links.push("Leave for later");
+        }
+        match link_row(ui, &links).map(|i| links[i]) {
+            Some("Get the shortcut") => self.set_mode(Mode::GetShortcut),
+            Some("Leave for later") => self.leave(snap),
+            Some(_) => self.shared.progress.lock().unwrap().set_group(!group),
+            None => {}
+        }
+    }
+
+    /// Puts the files where a connected phone finds them later, without a QR.
+    fn leave(&mut self, snap: &Snapshot) {
+        let files: Vec<&FileRow> = snap.files.iter().filter(|(_, it, f)| it.text.is_none() && f.making.is_none()).collect();
+        if let Err(e) = outbox::put(files.iter().map(|(_, it, _)| it.path.clone()).collect()) {
+            return error_box(&format!("Could not leave the files: {e}"));
+        }
+        for (id, ..) in &files {
+            self.shared.remove(*id);
+        }
+        let n = files.len();
+        self.notice = Some(if n == 1 { "1 file is waiting for the iPhone".into() } else { format!("{n} files are waiting for the iPhone") });
+        self.look_again();
+    }
+
+    /// Reads who is connected and what is left for them.
+    fn look_again(&mut self) {
+        self.connected = (devices::all(), outbox::list(), Instant::now());
+    }
+
     fn show_pairing(&mut self) {
-        self.direct = direct::address().filter(|_| tray::enabled());
+        self.direct = direct::port().filter(|_| tray::enabled());
+        self.new_invite();
         self.set_mode(Mode::Pair);
         self.picked = true;
         self.typing = None;
         self.force_qr = true;
+    }
+
+    fn new_invite(&mut self) {
+        match devices::invite() {
+            Ok(key) => self.invite = key,
+            Err(e) => error_box(&format!("Could not make an address: {e}")),
+        }
+        self.look_again();
     }
 
     /// Runs a change to direct.rs and takes over what came of it.
@@ -399,12 +479,13 @@ impl App {
             error_box(&format!("Could not change this: {e}"));
         }
         self.tray_on = tray::enabled();
-        self.direct = direct::address().filter(|_| tray::enabled());
+        self.direct = direct::port().filter(|_| tray::enabled());
+        self.new_invite();
     }
 
     /// "Back · Turn off · Disconnect all", centred as one line.
     fn pair_links(&mut self, ui: &mut egui::Ui) {
-        let width = 214.0;
+        let width = if self.connected.0.is_empty() { 88.0 } else { 172.0 };
         ui.allocate_ui_with_layout(egui::vec2(width, 18.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = 16.0;
             if ui.link(RichText::new("Back").small()).clicked() {
@@ -413,9 +494,15 @@ impl App {
             if ui.link(RichText::new("Turn off").small()).clicked() {
                 self.change_direct(direct::turn_off);
             }
-            let forget = ui.link(RichText::new("Disconnect all iPhones").small());
-            if forget.on_hover_text("Makes a new address. The old one stops working.").clicked() {
-                self.change_direct(|| direct::forget_phones().map(|_| ()));
+            if self.connected.0.iter().any(|d| d.key == self.invite) {
+                if ui.link(RichText::new("Add another").small()).clicked() {
+                    self.new_invite();
+                }
+            } else if !self.connected.0.is_empty() {
+                let forget = ui.link(RichText::new("Disconnect all").small());
+                if forget.on_hover_text("Their addresses stop working.").clicked() {
+                    self.change_direct(devices::forget_all);
+                }
             }
         });
     }
@@ -439,7 +526,7 @@ impl App {
         ui.add_space(14.0);
         let button = egui::Button::new(RichText::new("Turn on").color(Color32::WHITE)).fill(ACCENT);
         if ui.add_sized([160.0, 34.0], button).clicked() {
-            self.change_direct(|| direct::turn_on().map(|_| ()));
+            self.change_direct(direct::turn_on);
         }
         ui.add_space(6.0);
         if ui.link(RichText::new("Back").small()).clicked() {
@@ -601,6 +688,12 @@ impl App {
         ui.add_space(82.0);
         ui.label(RichText::new(icon::ADD).font(theme::icons(40.0)).color(LINE));
         ui.add_space(18.0);
+        if let Some(notice) = &self.notice {
+            ui.label(RichText::new(notice).font(theme::bold(17.0)).color(GREEN));
+            ui.spacing_mut().item_spacing.y = 2.0;
+            ui.label(RichText::new("Take them from the page on its Home Screen").color(MUTED).small());
+            return;
+        }
         ui.label(RichText::new("Nothing to send yet").font(theme::bold(17.0)).color(TEXT));
         ui.spacing_mut().item_spacing.y = 2.0;
         ui.label(RichText::new("Drop files here, or press Ctrl+V to paste").color(MUTED).small());
@@ -745,6 +838,7 @@ impl App {
         }
         let end = row_end(row);
         let (under, color, part) = match file.state {
+            State::Done if file.same => (format!("{} · was on this PC already", human(file.size)), MUTED, 0.0),
             State::Done => (human(file.size), MUTED, 0.0),
             State::Failed => ("Could not be saved".to_string(), ORANGE, 0.0),
             State::Moving => (
@@ -819,9 +913,133 @@ impl App {
         }
     }
 
+    /// A row with an icon instead of a preview, and a cross at the end. True: the cross was clicked.
+    fn plain_row(&mut self, ui: &mut egui::Ui, id: (&str, usize), glyph: &str, name: &str, under: &str, remove: &str) -> bool {
+        let (row, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), ROW), egui::Sense::hover());
+        ui.painter().rect_filled(row, 12.0, CARD);
+        ui.painter().rect_filled(row_thumb(row), 9.0, CARD_HOVER);
+        ui.painter().text(row_thumb(row).center(), egui::Align2::CENTER_CENTER, glyph, theme::icons(16.0), MUTED);
+        row_text(ui, row, row_end(row), name, under, MUTED, 0.0);
+        small_button(ui, row_end(row), id, icon::CLOSE, remove)
+    }
+
+    /// Who is connected, and the files left for them.
+    fn connected_rows(&mut self, ui: &mut egui::Ui) {
+        let (devices, files, _) = self.connected.clone();
+        for (i, device) in devices.iter().enumerate() {
+            let remove = format!("Disconnect {}", device.name);
+            if self.plain_row(ui, ("device", i), icon::PHONE, &device.name, "Connected · can send at any time", &remove) {
+                self.change_direct(|| devices::forget(&device.key));
+            }
+        }
+        for (i, file) in files.iter().enumerate() {
+            let name = file.file_name().unwrap_or_default().to_string_lossy();
+            if self.plain_row(ui, ("left", i), icon::FILE, &name, "Waiting for the iPhone", "Take it back") {
+                let _ = outbox::remove(file);
+                self.look_again();
+            }
+        }
+    }
+
+    /// One of several people the files go to.
+    fn person_row(&mut self, ui: &mut egui::Ui, id: usize, person: &Person) {
+        let (row, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), ROW), egui::Sense::hover());
+        ui.painter().rect_filled(row, 12.0, CARD);
+        ui.painter().rect_filled(row_thumb(row), 9.0, CARD_HOVER);
+        ui.painter().text(row_thumb(row).center(), egui::Align2::CENTER_CENTER, icon::PHONE, theme::icons(16.0), MUTED);
+        let end = row_end(row);
+        let part = person.moved as f32 / person.total.max(1) as f32;
+        if person.done == person.files {
+            tick(ui, end);
+        } else {
+            percent(ui, end, person.moved, person.total);
+        }
+        let under = format!("{} of {} · {}", person.done, person.files, person.ip);
+        row_text(ui, row, end, &person.name, &under, MUTED, if person.done == person.files { 0.0 } else { part });
+        let label = format!("{} has {} of {}", person.name, person.done, person.files);
+        let response = ui.interact(row, ui.scope_id().with(("person", id)), egui::Sense::hover());
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &label));
+    }
+
+    /// The several people, and how far each is.
+    fn people(&self, snap: &Snapshot) -> Vec<Person> {
+        let p = self.shared.progress.lock().unwrap();
+        let mut seen: HashMap<&str, usize> = HashMap::new();
+        p.people
+            .iter()
+            .map(|one| {
+                let n = seen.entry(one.kind).or_default();
+                *n += 1;
+                let mut row = Person { name: format!("{} {n}", one.kind), ip: one.ip, done: 0, files: 0, moved: 0, total: 0 };
+                for (id, item, _) in snap.files.iter().filter(|(_, _, f)| f.making.is_none()) {
+                    let f = one.files.get(*id).copied().unwrap_or_default();
+                    row.files += 1;
+                    row.done += f.done as usize;
+                    row.total += item.size;
+                    row.moved += if f.done { item.size } else { f.sent.min(item.size) };
+                }
+                row
+            })
+            .collect()
+    }
+
+    /// What the connection check found.
+    fn check_stage(&mut self, ui: &mut egui::Ui) -> bool {
+        let Some(report) = self.shared.check.lock().unwrap().clone() else { return false };
+        let (title, color, lines): (&str, Color32, Vec<String>) = match report.phone {
+            check::Phone::Waiting => return false,
+            check::Phone::Measuring => ("Measuring…", TEXT, vec!["Keep the page open on the iPhone".into()]),
+            check::Phone::Lost => ("The connection was lost", ORANGE, vec!["The iPhone stopped answering during the check".into()]),
+            check::Phone::Measured { down, up, ping, verdict } => {
+                let fine = verdict == check::Verdict::Fine;
+                let speed = |mbps: f64| format!("{mbps:.0} Mbps ({}/s)", human((mbps * 125_000.0) as u64));
+                let mut lines = vec![
+                    format!("To the iPhone: {}", speed(down)),
+                    format!("From the iPhone: {}", speed(up)),
+                    format!("Response time: {ping:.0} ms"),
+                ];
+                if let Some(link) = report.link.filter(|_| self.net == Net::Wifi) {
+                    lines.push(format!("This PC: {}, {} Mbps", if link.wifi { "Wi-Fi" } else { "cable" }, link.mbps));
+                }
+                lines.push(verdict.english().into());
+                (if fine { "The connection is good" } else { "The connection is slow" }, if fine { GREEN } else { ORANGE }, lines)
+            }
+        };
+        ui.add_space(38.0);
+        ui.label(RichText::new(icon::WIFI).font(theme::icons(34.0)).color(if color == TEXT { ACCENT } else { color }));
+        ui.add_space(14.0);
+        ui.label(RichText::new(title).font(theme::bold(17.0)).color(color));
+        ui.add_space(6.0);
+        ui.spacing_mut().item_spacing.y = 3.0;
+        for line in lines {
+            ui.allocate_ui(egui::vec2(ui.available_width() - 40.0, 0.0), |ui| {
+                ui.vertical_centered(|ui| ui.label(RichText::new(line).color(MUTED).small()));
+            });
+        }
+        ui.add_space(10.0);
+        match link_row(ui, &["Back", "Check again"]) {
+            Some(0) => self.set_mode(Mode::Receive),
+            Some(_) => check::begin(&self.shared),
+            None => {}
+        }
+        true
+    }
+
+    /// A hint below the list when the phone cannot get through.
+    fn check_hint(&self) -> Option<(&'static str, bool)> {
+        let report = self.shared.check.lock().unwrap().clone()?;
+        match report.firewall {
+            Some(check::Firewall::Blocked) => Some(("Windows Firewall may be blocking the app", true)),
+            _ if report.phone == check::Phone::Waiting && report.started.elapsed() > Duration::from_secs(40) => {
+                Some(("Page not opening? Check that both use the same Wi-Fi", false))
+            }
+            _ => None,
+        }
+    }
+
     /// Why some files will not go through the shortcut.
     fn warning(&self, files: &[FileRow]) -> Option<String> {
-        if matches!(self.mode, Mode::Browser | Mode::Receive | Mode::Pair) {
+        if matches!(self.mode, Mode::Browser | Mode::Receive | Mode::Pair | Mode::Check) {
             return None;
         }
         let big = files.iter().filter(|(_, it, _)| it.photos_format() && it.too_big()).count();
@@ -866,6 +1084,7 @@ impl App {
             let url = match self.mode {
                 Mode::Pair => self.pair_url().unwrap_or_else(|| self.receive_url()),
                 Mode::Receive => self.receive_url(),
+                Mode::Check => format!("{}/test", self.shared.base(self.ip())),
                 _ => self.page_url(),
             };
             ui.ctx().copy_text(url);
@@ -881,25 +1100,84 @@ impl App {
         ui.painter().text(middle.center(), egui::Align2::CENTER_CENTER, icon::SETTINGS, theme::icons(14.0), TEXT);
         egui::Popup::menu(&response).show(|ui| {
             ui.visuals_mut().widgets.inactive.bg_stroke = egui::Stroke::new(1.0, MUTED);
-            if ui.checkbox(&mut self.tray_on, "Icon next to the clock").changed() {
+            ui.spacing_mut().item_spacing.y = 5.0;
+            if ui.checkbox(&mut self.tray_on, "Icon next to the clock").on_hover_text("Drag files to it to send them. Starts with Windows.").changed() {
                 if let Err(e) = tray::set_enabled(self.tray_on) {
                     error_box(&format!("Could not change the icon: {e}"));
                 }
                 self.tray_on = tray::enabled();
-                self.direct = direct::address().filter(|_| tray::enabled());
+                self.direct = direct::port().filter(|_| tray::enabled());
             }
-            ui.label(RichText::new("Drag files to it to send them. Starts with Windows.").color(MUTED).small());
-            if ui.checkbox(&mut self.heic_on, "Save HEIC photos as JPG").changed() {
-                if let Err(e) = settings::set(&[(settings::HEIC, if self.heic_on { "on" } else { "off" })]) {
-                    error_box(&format!("Could not save the setting: {e}"));
+            let key = "Screenshot with Ctrl+Alt+S";
+            if self.choice(ui, settings::SHOT, key, "Draw around a part of the screen and the QR for it opens.", false) && !self.tray_on {
+                // The icon's process listens for the key.
+                self.change_direct(|| tray::set_enabled(true));
+            }
+
+            menu_heading(ui, "Received files");
+            self.folder_choice(ui);
+            let sorts = [("", "All together"), ("kind", "Photos, videos and files apart"), ("month", "A folder for each month")];
+            let now = settings::get(settings::SORT).unwrap_or_default();
+            for (value, label) in sorts {
+                if ui.radio(now == value, label).clicked() {
+                    save_setting(settings::SORT, value);
                 }
-                self.heic_on = settings::on(settings::HEIC);
             }
-            ui.label(RichText::new("For photos received from the iPhone.").color(MUTED).small());
-            ui.add_space(4.0);
-            if ui.link("Send without a QR…").clicked() {
+            self.choice(ui, settings::SKIP_SAME, "Skip files saved before", "The same photo sent again is not saved twice.", true);
+            self.choice(ui, settings::HEIC, "Save HEIC photos as JPG", "For photos received from the iPhone.", false);
+            let hint = "A web link sent from the iPhone opens in the browser by itself.";
+            self.choice(ui, settings::OPEN_LINKS, "Open links right away", hint, false);
+
+            menu_heading(ui, "Connected iPhones");
+            let connected = self.direct.is_some();
+            ui.add_enabled_ui(connected, |ui| {
+                let hint = "Adds “Leave for later” under the QR. Connected iPhones see those files only.";
+                self.choice(ui, settings::OUTBOX, "Can take files left for them", hint, false);
+                let hint = "Connected iPhones see the text or picture you copied, and their text is copied here. Passwords from a password manager are left out.";
+                self.choice(ui, settings::CLIPBOARD, "Share the clipboard", hint, false);
+            });
+            let label = if connected { "Connected devices…" } else { "Send without a QR…" };
+            if ui.link(label).clicked() {
                 self.show_pairing();
                 ui.close();
+            }
+            if ui.link("Check the connection…").clicked() {
+                self.set_mode(Mode::Check);
+                self.picked = true;
+                self.typing = None;
+                self.force_qr = true;
+                ui.close();
+            }
+        });
+    }
+
+    /// A checkbox for a setting. True: it was just changed.
+    fn choice(&mut self, ui: &mut egui::Ui, name: &str, label: &str, hint: &str, usual: bool) -> bool {
+        let mut on = if usual { !settings::off(name) } else { settings::on(name) };
+        let changed = ui.checkbox(&mut on, label).on_hover_text(hint).changed();
+        if changed {
+            save_setting(name, if on { "on" } else { "off" });
+            tray::reload();
+        }
+        changed
+    }
+
+    fn folder_choice(&mut self, ui: &mut egui::Ui) {
+        let Some(now) = receive::folder() else { return };
+        let own = receive::usual_folder().as_ref() != Some(&now);
+        ui.horizontal(|ui| {
+            let name = now.file_name().map_or(now.display().to_string(), |n| n.to_string_lossy().into_owned());
+            ui.label(format!("Saved in {}", shorten(&name, 18))).on_hover_text(now.display().to_string());
+            if ui.link("Change").clicked() {
+                let to = self.picked_folder.clone();
+                std::thread::spawn(move || {
+                    let picked = rfd::FileDialog::new().set_title("Save received files in").set_directory(now).pick_folder();
+                    *to.lock().unwrap() = picked;
+                });
+                ui.close();
+            }
+            if own && ui.link("Reset").clicked() {
+                save_setting(settings::FOLDER, "");
             }
         });
     }
@@ -908,7 +1186,7 @@ impl App {
     fn add_buttons(&mut self, ui: &mut egui::Ui, frame: &eframe::Frame, hovering: bool) {
         let (row, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 40.0), egui::Sense::hover());
         if self.mode.incoming() && !hovering {
-            if outlined(ui, row, icon::FOLDER, "Open the From iPhone folder", false) {
+            if outlined(ui, row, icon::FOLDER, "Open the folder for received files", false) {
                 receive::show_in_explorer(None);
             }
             return;
@@ -939,6 +1217,57 @@ impl App {
     }
 }
 
+/// One of several people, for the list.
+struct Person {
+    name: String,
+    ip: IpAddr,
+    done: usize,
+    files: usize,
+    moved: u64,
+    total: u64,
+}
+
+fn save_setting(name: &str, value: &str) {
+    if let Err(e) = settings::set(&[(name, value)]) {
+        error_box(&format!("Could not save the setting: {e}"));
+    }
+}
+
+/// A setting, read from the disk once a second at most: this is asked for every frame.
+fn settings_on(ui: &egui::Ui, name: &'static str) -> bool {
+    let id = egui::Id::unique(("setting", name));
+    let now = Instant::now();
+    let known = ui.data(|d| d.get_temp::<(Instant, bool)>(id)).filter(|(at, _)| now - *at < Duration::from_secs(1));
+    let (_, on) = known.unwrap_or_else(|| {
+        let fresh = (now, settings::on(name));
+        ui.data_mut(|d| d.insert_temp(id, fresh));
+        fresh
+    });
+    on
+}
+
+fn menu_heading(ui: &mut egui::Ui, text: &str) {
+    ui.add_space(5.0);
+    ui.label(RichText::new(text).color(MUTED).small());
+}
+
+fn shorten(name: &str, most: usize) -> String {
+    if name.chars().count() <= most { name.into() } else { name.chars().take(most - 1).chain(['…']).collect() }
+}
+
+/// Small links next to each other in the middle. Returns the one that was clicked.
+fn link_row(ui: &mut egui::Ui, links: &[&str]) -> Option<usize> {
+    let font = theme::regular(12.0);
+    let gap = 16.0;
+    let text: f32 = links.iter().map(|l| ui.painter().layout_no_wrap(l.to_string(), font.clone(), TEXT).size().x).sum();
+    let width = text + gap * (links.len() - 1) as f32;
+    ui.allocate_ui_with_layout(egui::vec2(width, 18.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+        ui.spacing_mut().item_spacing.x = gap;
+        links.iter().enumerate().filter_map(|(i, l)| ui.link(RichText::new(*l).small()).clicked().then_some(i)).last()
+    })
+    .inner
+}
+
 /// Looks the files up on a thread of its own: one may be on a sleeping disk.
 fn load_recent() -> Recent {
     let recent = Recent::default();
@@ -960,7 +1289,7 @@ fn about(item: &Item) -> String {
 }
 
 /// `link` starts with http:// or https://, see `as_link`.
-fn open_link(link: &str) {
+pub fn open_link(link: &str) {
     use windows::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
     use windows::core::{HSTRING, w};
     unsafe { ShellExecuteW(None, w!("open"), &HSTRING::from(link), None, None, SW_SHOWNORMAL) };
@@ -1289,7 +1618,18 @@ impl eframe::App for App {
             }
         }
 
+        if let Some(folder) = self.picked_folder.lock().unwrap().take() {
+            save_setting(settings::FOLDER, &folder.to_string_lossy());
+        }
+        // The icon's process changes these when a phone connects or takes a file.
+        if self.connected.2.elapsed() > Duration::from_secs(1) && self.mode == Mode::Pair {
+            self.look_again();
+        }
+
         let files = self.shared.live();
+        if !files.is_empty() {
+            self.notice = None;
+        }
         // A video that was made smaller comes in from its own thread.
         if !self.mode.incoming() && files.last().is_some_and(|(id, ..)| *id >= self.checked) {
             self.show_sending();
@@ -1319,7 +1659,9 @@ impl eframe::App for App {
             return;
         }
 
-        let all_done = !snap.files.is_empty() && snap.files.iter().all(|(_, _, f)| f.done);
+        let group = self.shared.progress.lock().unwrap().group;
+        // With several people nobody is the last one: the window is closed by hand.
+        let all_done = !group && !snap.files.is_empty() && snap.files.iter().all(|(_, _, f)| f.done);
         if !all_done || receiving || self.typing.is_some() {
             self.finished_at = None;
         } else if active == 0 && self.finished_at.is_none() {
@@ -1340,7 +1682,8 @@ impl eframe::App for App {
         if !moving {
             self.force_qr = false;
         }
-        let show_progress = self.finished_at.is_some() || (moving && !self.force_qr);
+        // The others still need the QR while one is downloading.
+        let show_progress = self.finished_at.is_some() || (moving && !self.force_qr && !(group && !self.mode.incoming()));
         if !show_progress {
             self.outcome.0 = Outcome::Moving;
         }
@@ -1366,7 +1709,7 @@ impl eframe::App for App {
                 self.empty_stage(&mut inside);
             } else if self.mode == Mode::Pair && self.direct.is_none() {
                 self.pair_offer(&mut inside);
-            } else {
+            } else if self.mode != Mode::Check || !self.check_stage(&mut inside) {
                 self.qr_stage(&mut inside, &snap);
             }
             ui.add_space(14.0);
@@ -1392,7 +1735,18 @@ impl eframe::App for App {
             } else {
                 "file"
             };
-            let count = format!("{count} {what}{}", if count == 1 { "" } else { "s" });
+            let mut count = format!("{count} {what}{}", if count == 1 { "" } else { "s" });
+            let mut under = human(total);
+            let people = if group && !self.mode.incoming() { self.people(&snap) } else { Vec::new() };
+            if self.mode == Mode::Check {
+                count = "Connection check".into();
+                under.clear();
+            } else if self.mode == Mode::Pair {
+                count = "Connected devices".into();
+                under.clear();
+            } else if !people.is_empty() {
+                under = format!("{under} · {} of {} people have it all", people.iter().filter(|p| p.done == p.files).count(), people.len());
+            }
             ui.horizontal(|ui| {
                 if show_recent {
                     ui.label(RichText::new("Sent lately").font(theme::bold(13.0)).color(TEXT));
@@ -1402,14 +1756,15 @@ impl eframe::App for App {
                     }
                 } else {
                     ui.label(RichText::new(count).font(theme::bold(13.0)).color(TEXT));
-                    ui.label(RichText::new(format!("  {}", human(total))).color(MUTED).small());
+                    ui.label(RichText::new(format!("  {under}")).color(MUTED).small());
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| update_row(ui, &self.update));
             });
             ui.add_space(8.0);
 
             // Keep room for the add button, the warning and the footer below the list.
-            let warning = self.warning(&snap.files);
+            let hint = if self.mode == Mode::Check { self.check_hint() } else { None };
+            let warning = hint.map(|(text, _)| text.to_string()).or_else(|| self.warning(&snap.files));
             let below = 10.0 + 40.0 + if warning.is_some() { 22.0 } else { 0.0 } + 10.0 + 34.0;
             let list = (ui.available_height() - below).max(ROW);
             egui::ScrollArea::vertical().max_height(list).min_scrolled_height(list).auto_shrink([false, false]).show(
@@ -1423,12 +1778,17 @@ impl eframe::App for App {
                         for (id, item) in recent.iter().enumerate() {
                             self.recent_row(ui, id, item);
                         }
+                    } else if self.mode == Mode::Pair {
+                        self.connected_rows(ui);
                     } else if self.mode.incoming() {
                         // The newest on top.
                         for (id, file) in incoming.iter().enumerate().rev() {
                             self.incoming_row(ui, id, file);
                         }
                     } else {
+                        for (id, person) in people.iter().enumerate() {
+                            self.person_row(ui, id, person);
+                        }
                         for row in &snap.files {
                             self.file_row(ui, row);
                         }
@@ -1440,7 +1800,16 @@ impl eframe::App for App {
             self.add_buttons(ui, frame, hovering);
             if let Some(warning) = warning {
                 ui.add_space(6.0);
-                ui.vertical_centered(|ui| ui.label(RichText::new(warning).color(ORANGE).small()));
+                ui.vertical_centered(|ui| {
+                    let text = RichText::new(warning).color(ORANGE).small();
+                    if hint.is_some_and(|(_, firewall)| firewall) {
+                        if ui.link(text).on_hover_text("Opens the list of allowed apps").clicked() {
+                            check::open_firewall_settings();
+                        }
+                    } else {
+                        ui.label(text);
+                    }
+                });
             }
             ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| self.footer(ui));
         });

@@ -10,9 +10,9 @@ use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, GUID_ContainerFormatPng, GUID_WICPixelFormat24bppBGR, IWICImagingFactory,
     WICBitmapEncoderNoCache, WICBitmapIgnoreAlpha, WICConvertBitmapSource,
 };
-use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
+use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx};
 use windows::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
+    CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber, IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
 };
 use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock};
 use windows::Win32::System::Ole::{CF_BITMAP, CF_HDROP, CF_UNICODETEXT};
@@ -25,6 +25,12 @@ use windows::core::{HSTRING, Result, w};
 pub enum Pasted {
     Files(Vec<PathBuf>),
     Text(String),
+}
+
+/// What a connected iPhone may see of the clipboard.
+pub enum Clip {
+    Text(String),
+    Png(Vec<u8>),
 }
 
 static PRESSED: AtomicBool = AtomicBool::new(false);
@@ -106,9 +112,68 @@ pub fn read() -> Option<Pasted> {
     None
 }
 
+/// Text or a picture, but no files, and nothing from a password manager: those mark what they copy
+/// with one of these formats. Without `whole`, a picture comes empty.
+pub fn shareable(whole: bool) -> Option<Clip> {
+    unsafe {
+        for name in [w!("ExcludeClipboardContentFromMonitorProcessing"), w!("Clipboard Viewer Ignore")] {
+            if IsClipboardFormatAvailable(RegisterClipboardFormatW(name)).is_ok() {
+                return None;
+            }
+        }
+        if IsClipboardFormatAvailable(CF_HDROP.0.into()).is_ok() {
+            return None;
+        }
+        let history = RegisterClipboardFormatW(w!("CanIncludeInClipboardHistory"));
+        if IsClipboardFormatAvailable(history).is_ok() {
+            let _open = Open::new()?;
+            if GetClipboardData(history).is_ok_and(|h| global_bytes(h).iter().take(4).all(|b| *b == 0)) {
+                return None;
+            }
+        }
+        let has = |format: u32| IsClipboardFormatAvailable(format).is_ok();
+        if !whole && !has(CF_UNICODETEXT.0.into()) {
+            let picture = has(CF_BITMAP.0.into()) || has(RegisterClipboardFormatW(w!("PNG")));
+            return picture.then(|| Clip::Png(Vec::new()));
+        }
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+    }
+    match read()? {
+        Pasted::Text(text) => Some(Clip::Text(text.replace("\r\n", "\n"))),
+        Pasted::Files(files) => {
+            let data = std::fs::read(files.first()?).ok();
+            for file in files {
+                let _ = std::fs::remove_file(file);
+            }
+            data.map(Clip::Png)
+        }
+    }
+}
+
+/// Changes whenever something is copied.
+pub fn clipboard_number() -> u32 {
+    unsafe { GetClipboardSequenceNumber() }
+}
+
+/// Puts files on the clipboard, to paste in a folder or a chat.
+pub fn copy_files(window: HWND, files: &[PathBuf]) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    // DROPFILES: where the names begin, a point, two flags, the last one for UTF-16.
+    let mut data: Vec<u8> = [20u32, 0, 0, 0, 1].iter().flat_map(|n| n.to_le_bytes()).collect();
+    for file in files {
+        data.extend(file.as_os_str().encode_wide().chain([0]).flat_map(u16::to_le_bytes));
+    }
+    data.extend([0, 0]);
+    put(window, CF_HDROP.0.into(), &data)
+}
+
 /// Puts text on the clipboard. `window` becomes its owner, which Windows wants to see.
 pub fn copy(window: HWND, text: &str) -> bool {
-    let units: Vec<u16> = text.replace('\n', "\r\n").encode_utf16().chain([0]).collect();
+    let data: Vec<u8> = text.replace('\n', "\r\n").encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect();
+    put(window, CF_UNICODETEXT.0.into(), &data)
+}
+
+fn put(window: HWND, format: u32, data: &[u8]) -> bool {
     unsafe {
         if !(0..10).any(|n| {
             std::thread::sleep(Duration::from_millis(15 * n.min(1)));
@@ -117,14 +182,14 @@ pub fn copy(window: HWND, text: &str) -> bool {
             return false;
         }
         let _open = Open;
-        let Ok(block) = GlobalAlloc(GMEM_MOVEABLE, units.len() * 2) else { return false };
+        let Ok(block) = GlobalAlloc(GMEM_MOVEABLE, data.len()) else { return false };
         let at = GlobalLock(block);
         if at.is_null() {
             return false;
         }
-        std::ptr::copy_nonoverlapping(units.as_ptr(), at.cast(), units.len());
+        std::ptr::copy_nonoverlapping(data.as_ptr(), at.cast(), data.len());
         let _ = GlobalUnlock(block);
-        EmptyClipboard().is_ok() && SetClipboardData(CF_UNICODETEXT.0.into(), Some(HANDLE(block.0))).is_ok()
+        EmptyClipboard().is_ok() && SetClipboardData(format, Some(HANDLE(block.0))).is_ok()
     }
 }
 
@@ -155,7 +220,7 @@ unsafe fn global_bytes(h: HANDLE) -> Vec<u8> {
     }
 }
 
-unsafe fn save_png(bitmap: HBITMAP, path: &Path) -> Result<()> {
+pub unsafe fn save_png(bitmap: HBITMAP, path: &Path) -> Result<()> {
     unsafe {
         let wic: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
         // Screenshots often carry an alpha channel full of zeros, which would come out invisible.
@@ -184,7 +249,7 @@ pub fn images_dir() -> PathBuf {
 }
 
 /// e.g. "Image 2026-12-22 14.30.05.png", the name it gets on the phone.
-fn image_path() -> Option<PathBuf> {
+pub fn image_path() -> Option<PathBuf> {
     let dir = images_dir();
     std::fs::create_dir_all(&dir).ok()?;
     let t = unsafe { GetLocalTime() };

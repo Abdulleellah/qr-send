@@ -54,6 +54,8 @@ enum State {
 struct Move {
     id: String,
     name: String,
+    /// "the iPhone", or the name it was given.
+    from: String,
     /// Unknown when the phone does not say.
     size: Option<u64>,
     got: u64,
@@ -74,7 +76,7 @@ struct Moves {
 
 static MOVES: Mutex<Moves> = Mutex::new(Moves { list: Vec::new(), left: 0, ticking: false });
 
-fn put(id: &str, name: &str, size: Option<u64>, got: u64, left: Option<u64>) {
+fn put(id: &str, name: &str, from: &str, size: Option<u64>, got: u64, left: Option<u64>) {
     let now = Instant::now();
     let mut m = MOVES.lock().unwrap();
     if let Some(left) = left {
@@ -89,6 +91,7 @@ fn put(id: &str, name: &str, size: Option<u64>, got: u64, left: Option<u64>) {
         None => m.list.push(Move {
             id: id.into(),
             name: name.into(),
+            from: from.into(),
             size,
             got,
             page: left.is_some(),
@@ -112,8 +115,8 @@ fn end(id: &str, state: State) {
 }
 
 /// More of a file from the page is on disk.
-pub fn piece(id: &str, name: &str, size: u64, got: u64, left: u64) {
-    put(id, name, Some(size), got, Some(left));
+pub fn piece(id: &str, name: &str, size: u64, got: u64, left: u64, from: &str) {
+    put(id, name, from, Some(size), got, Some(left));
 }
 
 pub fn saved(id: &str) {
@@ -133,10 +136,10 @@ pub struct Watch {
 }
 
 impl Watch {
-    pub fn new(size: Option<u64>) -> Watch {
+    pub fn new(size: Option<u64>, from: &str) -> Watch {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let id = format!("share-{}", NEXT.fetch_add(1, Ordering::Relaxed));
-        put(&id, "", size, 0, None);
+        put(&id, "", from, size, 0, None);
         Watch { id, size, got: 0, ended: false }
     }
 
@@ -147,7 +150,7 @@ impl Watch {
     pub fn add(&mut self, bytes: usize) {
         if bytes > 0 {
             self.got += bytes as u64;
-            put(&self.id, "", self.size, self.got, None);
+            put(&self.id, "", "", self.size, self.got, None);
         }
     }
 
@@ -178,6 +181,7 @@ pub fn name(watch: &str, name: &str) {
 struct Look {
     state: State,
     name: String,
+    from: String,
     /// None: the size is not known.
     share: Option<f32>,
     detail: String,
@@ -203,13 +207,13 @@ impl Moves {
                     n => format!("{n} files"),
                 }),
                 State::Failed => (6, "It could not be saved on this PC".into()),
-                _ => (6, "The connection to the iPhone was lost".into()),
+                _ => (6, format!("The connection to {} was lost", last.from)),
             };
             let state = if last.state == State::Moving { State::Lost } else { last.state };
             let share = if state == State::Saved { Some(1.0) } else { last.share() };
             // A phone that went silent has been waited for already.
             return (quiet < Duration::from_secs(keep) || last.state == State::Moving && quiet < Duration::from_secs(66))
-                .then(|| Look { state, name: last.name.clone(), share, detail });
+                .then(|| Look { state, name: last.name.clone(), from: last.from.clone(), share, detail });
         }
         // The page knows the whole of it; the share menu sends one file after another.
         let (mut got, mut size, mut known) = (0, self.left, true);
@@ -220,7 +224,7 @@ impl Moves {
         }
         let mut parts = vec![if known { format!("{} of {}", human(got), human(size)) } else { human(got) }];
         if quiet > Duration::from_secs(4) {
-            parts = vec!["Waiting for the iPhone…".into()];
+            parts = vec![format!("Waiting for {}…", last.from)];
         } else if known && got >= size {
             parts = vec!["Saving…".into()];
         } else if speed > 0.0 {
@@ -233,7 +237,7 @@ impl Moves {
             parts.push(format!("{} saved", count(State::Saved)));
         }
         let share = known.then(|| (got as f64 / size.max(1) as f64).min(1.0) as f32);
-        Some(Look { state: State::Moving, name: last.name.clone(), share, detail: parts.join("  ·  ") })
+        Some(Look { state: State::Moving, name: last.name.clone(), from: last.from.clone(), share, detail: parts.join("  ·  ") })
     }
 }
 
@@ -447,13 +451,13 @@ fn paint(window: HWND, look: &Look) {
         let at = |left, top, right, bottom| RECT { left, top, right, bottom };
 
         let (glyph, title, colour) = match look.state {
-            State::Moving => (icon::RECEIVE, "Receiving from the iPhone", theme::ACCENT),
-            State::Saved => (icon::CHECK, "Saved from the iPhone", theme::GREEN),
-            _ => (icon::CLOSE, "Not received", theme::ORANGE),
+            State::Moving => (icon::RECEIVE, format!("Receiving from {}", look.from), theme::ACCENT),
+            State::Saved => (icon::CHECK, format!("Saved from {}", look.from), theme::GREEN),
+            _ => (icon::CLOSE, "Not received".to_string(), theme::ORANGE),
         };
         let (glyphs, thin, strong) = (w!("Segoe MDL2 Assets"), w!("Segoe UI"), w!("Segoe UI Semibold"));
         write(glyph, glyphs, 14, colour, at(16, 11, 32, 31), DT_CENTER);
-        write(title, strong, 14, theme::TEXT, at(40, 10, CLOSE.left, 31), DT_LEFT);
+        write(&title, strong, 14, theme::TEXT, at(40, 10, CLOSE.left, 31), DT_LEFT);
         write(icon::CLOSE, glyphs, 10, theme::MUTED, CLOSE, DT_CENTER);
         let mut end = CARD.0 - 16;
         if let (State::Moving, Some(share)) = (look.state, look.share) {
@@ -517,6 +521,7 @@ mod tests {
             .map(|(i, &(state, size, got, page))| Move {
                 id: i.to_string(),
                 name: format!("{i}.jpg"),
+                from: "the iPhone".into(),
                 size,
                 got,
                 page,

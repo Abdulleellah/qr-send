@@ -7,6 +7,7 @@ use std::collections::HashSet;
 use std::fs::File;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{self, Read, Seek, SeekFrom};
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -23,7 +24,7 @@ const MAX_FILES: usize = 10_000;
 /// The files that go into the ZIP, or nothing when there is no point or no room.
 pub fn files(sh: &Shared) -> Vec<(usize, Arc<Item>)> {
     let files: Vec<_> =
-        sh.ready().into_iter().filter(|(_, it, _)| it.text.is_none()).map(|(i, it, _)| (i, it)).collect();
+        sh.ready(None).into_iter().filter(|(_, it, f)| it.text.is_none() && !(sh.once && f.done)).map(|(i, it, _)| (i, it)).collect();
     let total: u64 = files.iter().map(|(_, it)| it.size).sum();
     if (2..=MAX_FILES).contains(&files.len()) && total <= MAX_BYTES { files } else { Vec::new() }
 }
@@ -197,6 +198,7 @@ fn checksum(item: &Item, modified: SystemTime) -> io::Result<u32> {
 struct Sending {
     archive: Arc<Archive>,
     shared: Arc<Shared>,
+    who: Option<IpAddr>,
     at: u64,
     end: u64,
     open: Option<(usize, File)>,
@@ -240,7 +242,7 @@ impl Read for Sending {
         p.last_byte = now;
         p.sent += n as u64;
         if let Some((id, reached)) = moved {
-            let f = &mut p.files[id];
+            let f = p.file(self.who, id);
             f.sent = f.sent.max(reached);
         }
         drop(p);
@@ -249,7 +251,7 @@ impl Read for Sending {
     }
 }
 
-pub fn serve(req: Request, sh: &Arc<Shared>) {
+pub fn serve(req: Request, sh: &Arc<Shared>, who: Option<IpAddr>) {
     let files = files(sh);
     if files.is_empty() {
         return not_found(req);
@@ -279,14 +281,15 @@ pub fn serve(req: Request, sh: &Arc<Shared>) {
     let whole = start == 0 || resumes;
     {
         let mut p = sh.progress.lock().unwrap();
-        p.active += 1;
+        p.active(who, true);
         p.via_shortcut = false;
         // What the phone already has: a ZIP is only worth something once it is complete.
         if real && whole {
             for (at, part) in &archive.parts {
                 if let Part::File(id, item) = part {
-                    p.files[*id].done = false;
-                    p.files[*id].sent = start.saturating_sub(*at).min(item.size);
+                    let f = p.file(who, *id);
+                    f.done = false;
+                    f.sent = start.saturating_sub(*at).min(item.size);
                 }
             }
         }
@@ -295,6 +298,7 @@ pub fn serve(req: Request, sh: &Arc<Shared>) {
     let body = Sending {
         archive,
         shared: sh.clone(),
+        who,
         at: start,
         end: end + 1,
         open: None,
@@ -309,12 +313,13 @@ pub fn serve(req: Request, sh: &Arc<Shared>) {
     let arrived = ok && real && whole && finished.load(Ordering::Relaxed);
     {
         let mut p = sh.progress.lock().unwrap();
-        p.active -= 1;
+        p.active(who, false);
         p.last = Some(Instant::now());
         if arrived {
             for (id, item) in &files {
-                p.files[*id].done = true;
-                p.files[*id].sent = item.size;
+                let f = p.file(who, *id);
+                f.done = true;
+                f.sent = item.size;
             }
         }
     }
