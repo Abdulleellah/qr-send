@@ -4,15 +4,21 @@
 // The other way round, a page on the phone sends photos and files to this PC.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod convert;
+mod direct;
+mod history;
 mod page;
 mod paste;
+mod popup;
 mod receive;
+mod settings;
 mod setup;
 mod theme;
 mod thumb;
 mod tray;
 mod ui;
 mod update;
+mod zip;
 
 use eframe::egui;
 use std::collections::hash_map::RandomState;
@@ -36,6 +42,10 @@ const CLOSE_AFTER_DONE: Duration = Duration::from_millis(2500);
 const SHORTCUT_NAME: &str = "Save from PC";
 /// The iPhone shortcut, exported from Shortcuts (signed by Apple, shareable with anyone).
 const SHORTCUT_FILE: &[u8] = include_bytes!("../assets/Save from PC.shortcut");
+/// The other direction, for the share menu. Its URL field is empty: filling it in here would break
+/// the signature, and iOS only adds signed shortcuts.
+const SEND_SHORTCUT_NAME: &str = "Send to PC";
+const SEND_SHORTCUT_FILE: &[u8] = include_bytes!("../assets/Send to PC.shortcut");
 
 struct Item {
     name: String,
@@ -48,6 +58,10 @@ struct Item {
     link: Option<String>,
     /// Small preview, filled in by a background thread.
     thumb: OnceLock<Option<egui::ColorImage>>,
+    /// For a video made smaller: the original and its size.
+    was: Option<(PathBuf, u64)>,
+    /// The checksum a ZIP needs, and the date of the file it belongs to.
+    crc: Mutex<Option<(SystemTime, u32)>>,
 }
 
 /// The iPhone shortcut holds the whole download in memory, and iOS stops it on very large
@@ -69,7 +83,14 @@ impl Item {
             link: as_link(&text),
             text: Some(text),
             thumb: OnceLock::new(),
+            was: None,
+            crc: Mutex::new(None),
         })
+    }
+
+    /// The file the user chose, even if a smaller copy of it is sent.
+    fn original(&self) -> &Path {
+        self.was.as_ref().map_or(&self.path, |(path, _)| path)
     }
 
     /// Formats the Photos app accepts, small enough for the shortcut.
@@ -114,6 +135,10 @@ struct FileState {
     done: bool,
     /// Taken off the list in the window.
     removed: bool,
+    /// How far a smaller copy of this video is; the phone does not see it until that is done.
+    making: Option<f32>,
+    /// Why there is no smaller copy.
+    note: Option<&'static str>,
 }
 
 #[derive(Default)]
@@ -144,6 +169,10 @@ struct Shared {
     token: String,
     /// Set while the server runs, 0 otherwise.
     port: AtomicU16,
+    /// The port to use, or 0 for a new one at each start.
+    fixed_port: u16,
+    /// The server of the icon next to the clock, which only receives; see direct.rs.
+    direct: bool,
     server: Mutex<Option<Arc<Server>>>,
     /// Whether the window is open for files from the phone.
     receiving: AtomicBool,
@@ -166,13 +195,19 @@ impl Shared {
         Shared {
             progress: Mutex::new(Progress::default()),
             items: RwLock::new(Vec::new()),
-            token: random_token(),
+            token: random_token(20),
             port: AtomicU16::new(0),
+            fixed_port: 0,
+            direct: false,
             server: Mutex::new(None),
             receiving: AtomicBool::new(false),
             lan,
             tailscale,
         }
+    }
+
+    fn direct(token: String, fixed_port: u16) -> Shared {
+        Shared { token, fixed_port, direct: true, receiving: AtomicBool::new(true), ..Shared::new(None, None) }
     }
 
     fn running(&self) -> bool {
@@ -192,7 +227,7 @@ impl Shared {
             server.unblock();
             return Ok(());
         }
-        let server = Arc::new(Server::http("0.0.0.0:0").map_err(|e| e.to_string())?);
+        let server = Arc::new(Server::http((Ipv4Addr::UNSPECIFIED, self.fixed_port)).map_err(|e| e.to_string())?);
         let port = server.server_addr().to_ip().map(|a| a.port()).ok_or("no port")?;
         *slot = Some(server.clone());
         self.port.store(port, Ordering::Relaxed);
@@ -234,6 +269,13 @@ impl Shared {
             .filter(|(_, (_, f))| !f.removed)
             .map(|(i, (it, f))| (i, it.clone(), *f))
             .collect()
+    }
+
+    /// The ones the phone gets to see.
+    fn ready(&self) -> Vec<(usize, Arc<Item>, FileState)> {
+        let mut live = self.live();
+        live.retain(|(_, _, f)| f.making.is_none());
+        live
     }
 
     /// The file with this id, unless it was removed.
@@ -398,12 +440,16 @@ fn tailscale_ip() -> Option<IpAddr> {
     let sock = UdpSocket::bind("0.0.0.0:0").ok()?;
     sock.connect("100.100.100.100:53").ok()?;
     match sock.local_addr().ok()?.ip() {
-        IpAddr::V4(v4) if v4.octets()[0] == 100 && (v4.octets()[1] & 0xC0) == 64 => Some(IpAddr::V4(v4)),
+        IpAddr::V4(v4) if is_tailscale(v4) => Some(IpAddr::V4(v4)),
         _ => None,
     }
 }
 
-fn random_token() -> String {
+fn is_tailscale(ip: Ipv4Addr) -> bool {
+    ip.octets()[0] == 100 && (ip.octets()[1] & 0xC0) == 64
+}
+
+fn random_token(length: usize) -> String {
     let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
     let mut out = String::new();
     for i in 0..2u8 {
@@ -414,7 +460,7 @@ fn random_token() -> String {
         h.write_u8(i);
         out.push_str(&format!("{:016x}", h.finish()));
     }
-    out.truncate(20);
+    out.truncate(length);
     out
 }
 
@@ -456,18 +502,43 @@ fn respond_page(req: Request, html: String) {
 fn handle(req: Request, sh: &Arc<Shared>) {
     // tiny_http reads what is left of a body into one buffer of that size when a request is
     // dropped, so a huge announced size could take the app down. The page never sends one.
+    let url = req.url().to_string();
+    let (path, query) = url.split_once('?').unwrap_or((&url, ""));
+    let mut parts = path.trim_start_matches('/').split('/');
+    let known = parts.next() == Some(sh.token.as_str());
+    let (what, which) = (parts.next(), parts.next());
+
+    // From the share menu: whole files, read in small pieces.
+    if known && sh.direct && what == Some("share") && *req.method() == Method::Post {
+        return direct::share(req, sh, query);
+    }
     if req.body_length().is_some_and(|n| n > receive::MAX_PIECE) {
         std::mem::forget(req);
         return;
     }
-    let url = req.url().to_string();
-    let (path, query) = url.split_once('?').unwrap_or((&url, ""));
-    let mut parts = path.trim_start_matches('/').split('/');
-
-    if parts.next() != Some(sh.token.as_str()) {
+    // The permanent address is only good for sending to this PC.
+    if !known || (sh.direct && !matches!(what, Some("pair" | "ping" | "r" | "up" | "say" | "shortcut"))) {
         return not_found(req);
     }
-    match (parts.next(), parts.next()) {
+    match (what, which) {
+        (Some("pair"), _) if sh.direct => {
+            // The host the phone used, 100.64.0.0/10 being Tailscale's.
+            let tailscale = req
+                .headers()
+                .iter()
+                .find(|h| h.field.equiv("Host"))
+                .and_then(|h| h.value.as_str().split(':').next()?.parse::<Ipv4Addr>().ok())
+                .is_some_and(is_tailscale);
+            let html = page::pair(sh, language(&req), tailscale);
+            respond_page(req, html);
+        }
+        // The pairing page tries out the PC's name with this, from its numeric address.
+        (Some("ping"), _) if sh.direct => {
+            let resp = Response::empty(204)
+                .with_header(header("Access-Control-Allow-Origin", "*"))
+                .with_header(header("Cache-Control", "no-store"));
+            let _ = req.respond(resp);
+        }
         (None, _) | (Some(""), _) => {
             {
                 let mut p = sh.progress.lock().unwrap();
@@ -507,9 +578,9 @@ fn handle(req: Request, sh: &Arc<Shared>) {
             let html = page::send(sh, language(&req));
             respond_page(req, html);
         }
-        (Some("up"), _) if *req.method() == Method::Post => {
+        (Some(to @ ("up" | "say")), _) if *req.method() == Method::Post => {
             if sh.receiving.load(Ordering::Relaxed) {
-                receive::upload(req, sh, query);
+                if to == "up" { receive::upload(req, sh, query) } else { direct::say(req, sh, query) }
             } else {
                 let _ = req.respond(Response::from_string("closed").with_status_code(403));
             }
@@ -529,7 +600,7 @@ fn handle(req: Request, sh: &Arc<Shared>) {
                 .find(|h| h.field.equiv("Host"))
                 .map(|h| h.value.as_str().to_string())
                 .unwrap_or_else(|| format!("127.0.0.1:{}", sh.port.load(Ordering::Relaxed)));
-            let mut photos = sh.live();
+            let mut photos = sh.ready();
             photos.retain(|(_, it, _)| it.photos_ok());
             // A second scan only gets what is still missing, so Photos has no duplicates.
             if photos.iter().any(|(_, _, f)| !f.done) {
@@ -547,7 +618,7 @@ fn handle(req: Request, sh: &Arc<Shared>) {
         }
         // For the page: "<done> <total> <active> <begun but not finished>", polled during downloads.
         (Some("status"), _) => {
-            let mut live = sh.live();
+            let mut live = sh.ready();
             live.retain(|(_, it, _)| it.text.is_none());
             let done = live.iter().filter(|(_, _, f)| f.done).count();
             let begun = live.iter().filter(|(_, _, f)| !f.done && f.sent > 0).count();
@@ -559,17 +630,20 @@ fn handle(req: Request, sh: &Arc<Shared>) {
         }
         (Some("shortcut"), _) => {
             sh.touch();
-            let resp = Response::from_data(SHORTCUT_FILE)
+            let (name, file) =
+                if sh.direct { (SEND_SHORTCUT_NAME, SEND_SHORTCUT_FILE) } else { (SHORTCUT_NAME, SHORTCUT_FILE) };
+            let resp = Response::from_data(file)
                 .with_header(header("Content-Type", "application/octet-stream"))
                 .with_header(header(
                     "Content-Disposition",
                     &format!(
-                        "attachment; filename=\"{SHORTCUT_NAME}.shortcut\"; filename*=UTF-8''{}.shortcut",
-                        percent_encode(SHORTCUT_NAME)
+                        "attachment; filename=\"{name}.shortcut\"; filename*=UTF-8''{}.shortcut",
+                        percent_encode(name)
                     ),
                 ));
             let _ = req.respond(resp);
         }
+        (Some("zip"), _) => zip::serve(req, sh),
         (Some("d"), Some(i)) => serve(req, sh, i, true),
         (Some("v"), Some(i)) => serve(req, sh, i, false),
         _ => not_found(req),
@@ -625,6 +699,19 @@ impl Read for Counting {
 
 const IF_RANGE: &str = "If-Range";
 
+/// What the phone asks for: first byte, last byte, status, and whether it carries on with a
+/// download it has the beginning of.
+fn wanted(req: &Request, tag: &str, size: u64) -> (u64, u64, u16, bool) {
+    let field = |name: &'static str| req.headers().iter().find(|h| h.field.equiv(name)).map(|h| h.value.as_str());
+    let range = field("Range")
+        .filter(|_| field(IF_RANGE).is_none_or(|t| t.trim() == tag))
+        .and_then(|value| parse_range(value, size));
+    match range {
+        Some((s, e)) => (s, e, 206, field(IF_RANGE).is_some()),
+        None => (0, size.saturating_sub(1), 200, false),
+    }
+}
+
 fn serve(req: Request, sh: &Arc<Shared>, idx: &str, attachment: bool) {
     let Some((i, item)) = idx.parse::<usize>().ok().and_then(|i| sh.item(i).map(|it| (i, it))).filter(|(_, it)| it.text.is_none())
     else {
@@ -640,15 +727,7 @@ fn serve(req: Request, sh: &Arc<Shared>, idx: &str, attachment: bool) {
     // back in If-Range so that it never glues two versions of a file together.
     let modified = file.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok());
     let tag = format!("\"{size:x}-{:x}\"", modified.map_or(0, |d| d.as_nanos()));
-    let field = |name: &'static str| req.headers().iter().find(|h| h.field.equiv(name)).map(|h| h.value.as_str());
-    let range = field("Range")
-        .filter(|_| field(IF_RANGE).is_none_or(|t| t.trim() == tag))
-        .and_then(|value| parse_range(value, size));
-    let (start, end, status) = match range {
-        Some((s, e)) => (s, e, 206),
-        None => (0, size.saturating_sub(1), 200),
-    };
-    let resumes = range.is_some() && field(IF_RANGE).is_some();
+    let (start, end, status, resumes) = wanted(&req, &tag, size);
     let len = if size == 0 { 0 } else { end - start + 1 };
     if file.seek(SeekFrom::Start(start)).is_err() {
         return not_found(req);
@@ -708,6 +787,8 @@ fn serve(req: Request, sh: &Arc<Shared>, idx: &str, attachment: bool) {
     if ok && track && completes && reached.load(Ordering::Relaxed) == size {
         p.files[i].done = true;
         p.files[i].sent = size;
+        drop(p);
+        history::add(&[item.original().to_path_buf()]);
     }
 }
 

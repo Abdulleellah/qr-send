@@ -1,7 +1,7 @@
-//! The two pages the iPhone sees after scanning: files and text from the PC, and the page that
-//! sends photos and files to the PC. In Arabic or English, to match the iPhone.
+//! The pages the iPhone sees after scanning: files and text from the PC, the page that sends
+//! photos, files and text to the PC, and the one that connects the iPhone for good. In Arabic or English, to match the iPhone.
 
-use crate::{Shared, html_escape, human};
+use crate::{Shared, direct, html_escape, human, zip};
 
 pub struct Lang {
     code: &'static str,
@@ -41,6 +41,41 @@ pub struct Lang {
     no_space: &'static str,
     not_saved: &'static str,
     retry: &'static str,
+    /// Every file in one ZIP.
+    zip: &'static str,
+    // Text to the PC.
+    text_hint: &'static str,
+    send_text: &'static str,
+    text_sent: &'static str,
+    text_failed: &'static str,
+    text_long: &'static str,
+    // The page that connects an iPhone for good.
+    pair_title: &'static str,
+    pair_heading: &'static str,
+    pair_sub: &'static str,
+    home_title: &'static str,
+    home_text: &'static str,
+    home_open: &'static str,
+    share_title: &'static str,
+    share_text: &'static str,
+    copy_address: &'static str,
+    get_shortcut: &'static str,
+    share_steps: &'static str,
+    pair_wait: &'static str,
+    pair_name: &'static str,
+    pair_ip: &'static str,
+}
+
+pub fn saved_on_pc(l: &Lang) -> &'static str {
+    l.send_done
+}
+
+pub fn no_space(l: &Lang) -> &'static str {
+    l.no_space
+}
+
+pub fn not_saved(l: &Lang) -> &'static str {
+    l.not_saved
 }
 
 pub const AR: Lang = Lang {
@@ -78,6 +113,29 @@ pub const AR: Lang = Lang {
     no_space: "ما فيه مساحة كافية في الكمبيوتر",
     not_saved: "ما قدر الكمبيوتر يحفظ الملف",
     retry: "إعادة",
+    zip: "تحميل الكل في ملف ZIP",
+    text_hint: "أو اكتب أو الصق نص أو رابط",
+    send_text: "إرسال النص",
+    text_sent: "وصل للكمبيوتر ✓",
+    text_failed: "ما وصل، تأكد من الاتصال وجرب مرة ثانية",
+    text_long: "النص طويل مرة، أرسله كملف",
+    pair_title: "ربط الآيفون",
+    pair_heading: "أرسل للكمبيوتر بدون كود",
+    pair_sub: "اختر طريقة وحدة أو الثنتين. تسويها مرة وحدة بس.",
+    home_title: "١. صفحة على الشاشة الرئيسية",
+    home_text: "افتح الصفحة، ثم زر المشاركة ← «إضافة إلى الشاشة الرئيسية». بعدها افتحها أي وقت وأرسل صور أو ملفات أو نص، بأي حجم.",
+    home_open: "افتح الصفحة",
+    share_title: "٢. زر في قائمة المشاركة",
+    share_text: "ترسل من تطبيق الصور مباشرة. الاختصار جاهز، وما ينقصه إلا عنوان كمبيوترك تلصقه مرة وحدة:",
+    copy_address: "نسخ العنوان بس",
+    get_shortcut: "نسخ العنوان وتحميل الاختصار",
+    share_steps: "<li>اضغط الزر، ووافق على التحميل.</li>\
+<li>افتح الملف من تنزيلات سفاري، واضغط <b>إضافة الاختصار</b>.</li>\
+<li>في تطبيق الاختصارات اضغط <b>⋯</b> على <b>Send to PC</b>، والصق العنوان في خانة الرابط الفاضية جنب <b>إحضار المحتويات من</b>، ثم احفظ.</li>\
+<li>جربه من تطبيق الصور: صورة ← مشاركة ← <b>Send to PC</b>، مو من زر التشغيل. لو سألك عن الاتصال، اختر <b>سماح</b>.</li>",
+    pair_wait: "لحظة، يختار أفضل عنوان…",
+    pair_name: "العنوان باسم الكمبيوتر، فيبقى شغال حتى لو تغير الـ IP.",
+    pair_ip: "العنوان مربوط بالـ IP الحالي. لو تغير، اربط الآيفون من جديد.",
 };
 
 pub const EN: Lang = Lang {
@@ -115,6 +173,29 @@ pub const EN: Lang = Lang {
     no_space: "Not enough space on the PC",
     not_saved: "The PC could not save this file",
     retry: "Retry",
+    zip: "Download all as a ZIP",
+    text_hint: "Or type or paste text or a link",
+    send_text: "Send text",
+    text_sent: "On the PC ✓",
+    text_failed: "Not sent. Check the connection and try again",
+    text_long: "That text is too long, send it as a file",
+    pair_title: "Connect this iPhone",
+    pair_heading: "Send to your PC without a code",
+    pair_sub: "Pick one way or both. You only do this once.",
+    home_title: "1. A page on your Home Screen",
+    home_text: "Open the page, then Share → “Add to Home Screen”. Open it from there any time to send photos, files or text of any size.",
+    home_open: "Open the page",
+    share_title: "2. A button in the share menu",
+    share_text: "Send right from Photos. The shortcut is ready-made; it only needs the address of your PC, pasted once:",
+    copy_address: "Copy the address only",
+    get_shortcut: "Copy address and get the shortcut",
+    share_steps: "<li>Tap the button and agree to the download.</li>\
+<li>Open the file from Safari’s downloads and tap <b>Add Shortcut</b>.</li>\
+<li>In the Shortcuts app tap <b>⋯</b> on <b>Send to PC</b>, paste the address into the empty URL field next to <b>Get Contents of</b>, and save.</li>\
+<li>Try it from Photos: a photo → Share → <b>Send to PC</b>, not with the play button. If it asks about the connection, choose <b>Allow</b>.</li>",
+    pair_wait: "One moment, picking the best address…",
+    pair_name: "The address uses the PC’s name, so it keeps working if the IP changes.",
+    pair_ip: "The address holds the current IP. If that changes, connect the iPhone again.",
 };
 
 /// A 3-second silent black video. Playing it muted and looped keeps the iPhone from locking,
@@ -145,6 +226,11 @@ html[dir=rtl] .name{text-align:right}
 .bar i{display:block;height:100%;width:0;background:var(--acc);border-radius:2px}
 .ok .size{color:var(--ok)} .ok .bar{display:none}
 .bad .size{color:var(--bad)}
+textarea{display:block;width:100%;min-height:76px;margin-bottom:10px;padding:10px 12px;border:0;border-radius:10px;background:var(--bg);color:var(--fg);font:16px -apple-system,system-ui,sans-serif;resize:vertical}
+.btn:disabled{opacity:.45}
+.wide{display:block;text-align:center;margin-bottom:12px}
+h2{font-size:17px;margin:2px 0 6px} .card p{margin:0 0 12px;color:var(--mut);font-size:14px;line-height:1.6}
+.card ol{margin:14px 0 2px;padding-inline-start:22px;color:var(--mut);font-size:14px;line-height:1.7} .card ol b{color:var(--fg)}
 .tips{color:var(--mut);font-size:13px;line-height:1.7;margin-top:18px}
 #awake{display:none;position:sticky;top:8px;z-index:9;background:var(--acc);color:#fff;font-size:14px;font-weight:600;padding:10px 14px;border-radius:12px;margin-bottom:12px}
 #awake.done{background:var(--ok);animation:pop .45s}
@@ -161,6 +247,18 @@ html[dir=rtl] .name{text-align:right}
 @keyframes shake{0%,100%{transform:none}15%,55%{transform:translateX(-7px)}35%,75%{transform:translateX(7px)}}
 @media (prefers-reduced-motion: reduce){#awake,.card,#mark svg{animation:none!important}#mark svg *{animation:none;stroke-dashoffset:0}@keyframes mark{0%,100%{opacity:0}15%,80%{opacity:1}}}
 #nosleep{position:fixed;bottom:0;left:0;width:2px;height:2px;opacity:.01;pointer-events:none}
+"#;
+
+/// The Clipboard API needs HTTPS; copying a selection does not.
+const COPY_JS: &str = r#"
+function copyText(text){
+  var t=document.createElement('textarea'), ok=false;
+  t.value=text; t.readOnly=true;
+  t.style.cssText='position:fixed;top:0;left:0;opacity:0;font-size:16px';
+  document.body.appendChild(t); t.focus(); t.select(); t.setSelectionRange(0,t.value.length);
+  try{ok=document.execCommand('copy')}catch(e){}
+  t.remove(); return ok;
+}
 "#;
 
 /// Keeps the screen on while something is moving: a locked iPhone pauses Safari. `mark` shows a
@@ -243,14 +341,8 @@ const DOWNLOAD_JS: &str = r#"
   }
   document.querySelectorAll('[data-open]').forEach(function(a){a.addEventListener('click',function(){got(a.dataset.open)})});
   document.querySelectorAll('[data-copy]').forEach(function(b){b.addEventListener('click',function(){
-    // The Clipboard API needs HTTPS; copying a selection does not.
-    var pre=document.getElementById('x'+b.dataset.copy), t=document.createElement('textarea'), ok=false;
-    t.value=pre.textContent; t.readOnly=true;
-    t.style.cssText='position:fixed;top:0;left:0;opacity:0;font-size:16px';
-    document.body.appendChild(t); t.focus(); t.select(); t.setSelectionRange(0,t.value.length);
-    try{ok=document.execCommand('copy')}catch(e){}
-    t.remove();
-    if(ok){ b.textContent=L.copied; got(b.dataset.copy); }
+    var pre=document.getElementById('x'+b.dataset.copy);
+    if(copyText(pre.textContent)){ b.textContent=L.copied; got(b.dataset.copy); }
     else { getSelection().selectAllChildren(pre); }
   })});
 })();
@@ -355,7 +447,49 @@ const SEND_JS: &str = r#"
     if(queue.length) start();
     input.value='';
   });
+
+  // Text goes in one piece. Sent again after a lost answer, it keeps its id.
+  var text=document.getElementById('text'), say=document.getElementById('say'), said=document.getElementById('said');
+  var last=null, textId='';
+  say.disabled=true;
+  text.addEventListener('input',function(){ say.disabled=!text.value.trim(); said.textContent=''; });
+  say.addEventListener('click',function(){
+    var t=text.value, card=say.closest('.card');
+    if(!t.trim()) return;
+    if(t!==last){ last=t; textId=Math.random().toString(36).slice(2)+Date.now().toString(36); }
+    say.disabled=true; card.className='card'; said.textContent=L.preparing;
+    var x=new XMLHttpRequest();
+    function bad(why){ say.disabled=false; card.className='card bad'; said.textContent=why; }
+    x.open('POST',BASE+'/say?id='+textId); x.timeout=15000;
+    x.setRequestHeader('Content-Type','text/plain;charset=utf-8');
+    x.onerror=x.ontimeout=function(){ bad(L.text_failed); };
+    x.onload=function(){
+      if(x.status===200){ last=null; text.value=''; card.className='card ok'; said.textContent=L.text_sent; mark('done'); }
+      else bad(x.status===403||x.status===404?L.closed:x.status===413?L.text_long:L.text_failed);
+    };
+    x.send(t);
+  });
   window.addEventListener('beforeunload',function(e){ if(busy){ e.preventDefault(); e.returnValue=''; } });
+})();
+"#;
+
+/// The connecting page. On the home network it prefers the PC's name to its IP, which the router
+/// may change, if this phone can reach the PC by that name.
+const PAIR_JS: &str = r#"
+(function(){
+  var note=document.getElementById('note'), open=document.getElementById('open'), copy=document.getElementById('copy'), get=document.getElementById('get');
+  function use(host,why){
+    var base='http://'+host+BASE;
+    open.href=base+'/r'; open.style.visibility='visible'; note.textContent=why;
+    function take(){ if(copyText(base+'/share')) copy.textContent=L.copied; else prompt('',base+'/share'); }
+    copy.disabled=get.disabled=false; copy.onclick=take;
+    get.onclick=function(){ take(); location.href=BASE+'/shortcut'; };
+  }
+  function here(){ use(location.host,TAILSCALE?'':L.pair_ip); }
+  if(TAILSCALE || !NAME || location.host===NAME) return location.host===NAME?use(NAME,L.pair_name):here();
+  var over=false, timer=setTimeout(function(){ if(!over){ over=true; here(); } },5000);
+  fetch('http://'+NAME+BASE+'/ping',{cache:'no-store'}).then(function(r){ if(!r.ok) throw 0; if(!over){ over=true; clearTimeout(timer); use(NAME,L.pair_name); } })
+    .catch(function(){ if(!over){ over=true; clearTimeout(timer); here(); } });
 })();
 "#;
 
@@ -391,6 +525,7 @@ fn shell(sh: &Shared, l: &Lang, title: &str, body: &str, strings: &[(&str, &str)
 {body}
 <script>
 var BASE={base}, L={{{strings}}};
+{COPY_JS}
 {awake}
 {script}
 </script>
@@ -412,7 +547,7 @@ fn size(bytes: u64) -> String {
 pub fn download(sh: &Shared, l: &Lang) -> String {
     let t = &sh.token;
     let mut cards = String::new();
-    let live = sh.live();
+    let live = sh.ready();
     for (i, it, _) in &live {
         if let Some(text) = &it.text {
             let open = match &it.link {
@@ -451,8 +586,13 @@ pub fn download(sh: &Shared, l: &Lang) -> String {
     let body = if files.is_empty() {
         format!("<h1>📥 {}</h1>\n<div class=\"sub\"></div>\n{cards}", l.title)
     } else {
+        let all = if zip::files(sh).is_empty() {
+            String::new()
+        } else {
+            format!("<a class=\"btn alt wide\" href=\"/{t}/zip\" download>{}</a>\n", l.zip)
+        };
         format!(
-            "<h1>📥 {}</h1>\n<div class=\"sub\">{} {} · {}</div>\n{cards}\n<div class=\"tips\">\n{}\n</div>",
+            "<h1>📥 {}</h1>\n<div class=\"sub\">{} {} · {}</div>\n{all}{cards}\n<div class=\"tips\">\n{}\n</div>",
             l.heading,
             files.len(),
             l.files,
@@ -470,11 +610,12 @@ pub fn send(sh: &Shared, l: &Lang) -> String {
         r#"<h1>📤 {}</h1>
 <div class="sub">{}</div>
 <label class="btn pick">{}<input id="input" type="file" multiple></label>
+<div class="card"><textarea id="text" dir="auto" placeholder="{}"></textarea><div class="row"><div class="meta"><div class="size" id="said"></div></div><button class="btn alt" id="say">{}</button></div></div>
 <div id="list"></div>
 <div class="tips">
 {}
 </div>"#,
-        l.send_heading, l.send_sub, l.choose, l.send_tips
+        l.send_heading, l.send_sub, l.choose, l.text_hint, l.send_text, l.send_tips
     );
     let strings = [
         ("send_awake", l.send_awake),
@@ -488,6 +629,35 @@ pub fn send(sh: &Shared, l: &Lang) -> String {
         ("no_space", l.no_space),
         ("not_saved", l.not_saved),
         ("retry", l.retry),
+        ("text_sent", l.text_sent),
+        ("text_failed", l.text_failed),
+        ("text_long", l.text_long),
     ];
     shell(sh, l, l.send_heading, &body, &strings, SEND_JS)
+}
+
+/// How to send without scanning from now on. `tailscale`: reached through its lasting address.
+pub fn pair(sh: &Shared, l: &Lang, tailscale: bool) -> String {
+    let body = format!(
+        r#"<h1>🔗 {}</h1>
+<div class="sub">{}</div>
+<div class="card"><h2>{}</h2><p>{}</p><a class="btn wide" id="open" style="visibility:hidden">{}</a></div>
+<div class="card"><h2>{}</h2><p>{}</p><button class="btn wide" id="get" style="width:100%;white-space:normal" disabled>{}</button><button class="btn alt wide" id="copy" style="width:100%" disabled>{}</button><ol>{}</ol></div>
+<div class="tips" id="note">{}</div>"#,
+        l.pair_heading,
+        l.pair_sub,
+        l.home_title,
+        l.home_text,
+        l.home_open,
+        l.share_title,
+        l.share_text,
+        l.get_shortcut,
+        l.copy_address,
+        l.share_steps,
+        l.pair_wait,
+    );
+    let strings = [("copied", l.copied), ("pair_name", l.pair_name), ("pair_ip", l.pair_ip)];
+    let name = direct::local_name().map(|n| format!("{n}:{}", sh.fixed_port)).unwrap_or_default();
+    let script = format!("var TAILSCALE={tailscale}, NAME={};{PAIR_JS}", js(&name));
+    shell(sh, l, l.pair_title, &body, &strings, &script)
 }

@@ -6,8 +6,8 @@ use crate::theme::{self, ACCENT, BG, CARD, CARD_HOVER, GREEN, LINE, MUTED, ORANG
 use crate::receive::{Incoming, State};
 use crate::update::{self, Check};
 use crate::{
-    CLOSE_AFTER_DONE, FileState, IDLE_TIMEOUT, Item, Qr, SHORTCUT_NAME, Shared, app_icon, error_box,
-    human, paste, percent_encode, receive, tray,
+    CLOSE_AFTER_DONE, FileState, IDLE_TIMEOUT, Item, Qr, SHORTCUT_NAME, Shared, app_icon, convert, direct, error_box, history,
+    human, paste, percent_encode, receive, settings, thumb, tray,
 };
 use eframe::egui::{self, Color32, RichText};
 use std::collections::{HashMap, VecDeque};
@@ -30,6 +30,8 @@ const COME_BACK: Duration = Duration::from_secs(15 * 60);
 const STAGE: f32 = 290.0;
 const ROW: f32 = 54.0;
 
+/// Files sent before, once they have been looked up.
+type Recent = Arc<Mutex<Option<Vec<Arc<Item>>>>>;
 type FileRow = (usize, Arc<Item>, FileState);
 
 #[derive(Clone, Copy, PartialEq)]
@@ -42,6 +44,23 @@ enum Mode {
     GetShortcut,
     /// QR opens the page that sends files from the phone to this PC.
     Receive,
+    /// QR connects the iPhone, so that it can send without a QR from then on.
+    Pair,
+}
+
+impl Mode {
+    /// The Receive tab.
+    fn incoming(self) -> bool {
+        matches!(self, Mode::Receive | Mode::Pair)
+    }
+}
+
+/// Which list a row and its preview belong to.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+enum List {
+    Sending,
+    Incoming,
+    Recent,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -121,10 +140,18 @@ struct App {
     force_qr: bool,
     /// (time, bytes sent) over the last few seconds.
     samples: VecDeque<(Instant, u64)>,
-    thumbs: HashMap<(bool, usize), egui::TextureHandle>,
+    thumbs: HashMap<(List, usize), egui::TextureHandle>,
     /// The text being written in the "Text or link" box, while it is open.
     typing: Option<String>,
     tray_on: bool,
+    heic_on: bool,
+    /// The lasting address, while sending without a QR is on.
+    direct: Option<direct::Address>,
+    recent: Recent,
+    /// The recent files are shown instead of the list.
+    show_recent: bool,
+    /// The text from the phone that was just copied.
+    copied: Option<(usize, Instant)>,
     update: Arc<Mutex<Check>>,
 }
 
@@ -171,6 +198,11 @@ impl App {
             thumbs: HashMap::new(),
             typing: None,
             tray_on: tray::enabled(),
+            heic_on: settings::on(settings::HEIC),
+            direct: direct::address().filter(|_| tray::enabled()),
+            recent: load_recent(),
+            show_recent: false,
+            copied: None,
             update: Arc::new(Mutex::new(Check::Idle)),
         };
         if !receive {
@@ -184,7 +216,7 @@ impl App {
     /// After something was added: the tab that can send it.
     fn show_sending(&mut self) {
         let files = self.shared.live();
-        let chosen = self.picked && self.mode != Mode::Receive;
+        let chosen = self.picked && !self.mode.incoming();
         if let Some(mode) = tab_for(&files, self.checked, chosen) {
             self.set_mode(mode);
             self.picked = false;
@@ -193,7 +225,7 @@ impl App {
     }
 
     fn set_mode(&mut self, mode: Mode) {
-        if (self.mode == Mode::Receive) != (mode == Mode::Receive) {
+        if self.mode.incoming() != mode.incoming() {
             self.samples.clear(); // They count the other direction.
         }
         self.mode = mode;
@@ -225,8 +257,14 @@ impl App {
         format!("{}/r", self.shared.base(self.ip()))
     }
 
+    /// The page that connects an iPhone, on the server of the icon next to the clock.
+    fn pair_url(&self) -> Option<String> {
+        self.direct.as_ref().map(|a| format!("http://{}:{}/{}/pair", self.ip(), a.port, a.key))
+    }
+
     fn qr_text(&self, files: &[FileRow]) -> String {
         match self.mode {
+            Mode::Pair => self.pair_url().unwrap_or_default(),
             Mode::Receive => self.receive_url(),
             // A single link needs no page: the scan opens it.
             Mode::Browser if let [(id, item, _)] = files && item.link.is_some() => {
@@ -270,7 +308,9 @@ impl App {
             let sense = if enabled { egui::Sense::click() } else { egui::Sense::hover() };
             let response = ui.interact(r, ui.scope_id().with(label), sense);
             response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, label));
-            let on = self.mode == mode || (mode == Mode::Photos && self.mode == Mode::GetShortcut);
+            let on = self.mode == mode
+                || (mode == Mode::Photos && self.mode == Mode::GetShortcut)
+                || (mode == Mode::Receive && self.mode == Mode::Pair);
             if on {
                 ui.painter().rect_filled(r, 11.0, ACCENT);
             } else if enabled && response.hovered() {
@@ -288,6 +328,7 @@ impl App {
                 self.set_mode(mode);
                 self.picked = true;
                 self.typing = None;
+                self.show_recent = false;
                 self.force_qr = true;
             }
         }
@@ -302,7 +343,10 @@ impl App {
         ui.add_space(14.0);
         self.qr.draw(ui, 196.0);
         ui.add_space(10.0);
+        let making = snap.files.iter().any(|(_, _, f)| f.making.is_some());
         let (title, under) = match self.mode {
+            Mode::Photos | Mode::Browser if making => ("Making the video smaller…", "Scan once it is ready"),
+            Mode::Pair => ("Scan to connect an iPhone", "Once per iPhone · the PC has to be on"),
             Mode::GetShortcut => ("Add the shortcut, once", "Scan, open the file, tap Add Shortcut"),
             Mode::Photos if snap.phone_seen => ("iPhone connected", "Scan again if nothing starts"),
             Mode::Photos => ("Scan with your iPhone", "Saves straight to Photos"),
@@ -315,7 +359,7 @@ impl App {
                 _ => ("Scan with your iPhone", "Opens a download page in Safari"),
             },
             Mode::Receive if snap.phone_seen => ("iPhone connected", "Choose photos or files on the iPhone"),
-            Mode::Receive => ("Scan to send to this PC", "Pick photos or files in Safari"),
+            Mode::Receive => ("Scan to send to this PC", "Photos, files or text, in Safari"),
         };
         ui.label(RichText::new(title).font(theme::bold(17.0)).color(TEXT));
         ui.spacing_mut().item_spacing.y = 2.0;
@@ -331,7 +375,75 @@ impl App {
                     self.set_mode(Mode::Photos);
                 }
             }
-            Mode::Browser | Mode::Receive => {}
+            Mode::Receive => {
+                if ui.link(RichText::new("Send without a QR next time").small()).clicked() {
+                    self.show_pairing();
+                }
+            }
+            Mode::Pair => self.pair_links(ui),
+            Mode::Browser => {}
+        }
+    }
+
+    fn show_pairing(&mut self) {
+        self.direct = direct::address().filter(|_| tray::enabled());
+        self.set_mode(Mode::Pair);
+        self.picked = true;
+        self.typing = None;
+        self.force_qr = true;
+    }
+
+    /// Runs a change to direct.rs and takes over what came of it.
+    fn change_direct(&mut self, change: impl FnOnce() -> std::io::Result<()>) {
+        if let Err(e) = change() {
+            error_box(&format!("Could not change this: {e}"));
+        }
+        self.tray_on = tray::enabled();
+        self.direct = direct::address().filter(|_| tray::enabled());
+    }
+
+    /// "Back · Turn off · Disconnect all", centred as one line.
+    fn pair_links(&mut self, ui: &mut egui::Ui) {
+        let width = 214.0;
+        ui.allocate_ui_with_layout(egui::vec2(width, 18.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 16.0;
+            if ui.link(RichText::new("Back").small()).clicked() {
+                self.set_mode(Mode::Receive);
+            }
+            if ui.link(RichText::new("Turn off").small()).clicked() {
+                self.change_direct(direct::turn_off);
+            }
+            let forget = ui.link(RichText::new("Disconnect all iPhones").small());
+            if forget.on_hover_text("Makes a new address. The old one stops working.").clicked() {
+                self.change_direct(|| direct::forget_phones().map(|_| ()));
+            }
+        });
+    }
+
+    /// What sending without a QR means, before it is turned on.
+    fn pair_offer(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(40.0);
+        ui.label(RichText::new(icon::LINK).font(theme::icons(34.0)).color(ACCENT));
+        ui.add_space(14.0);
+        ui.label(RichText::new("Send without a QR").font(theme::bold(17.0)).color(TEXT));
+        ui.add_space(4.0);
+        ui.spacing_mut().item_spacing.y = 2.0;
+        for line in [
+            "Connect an iPhone once, then send from its",
+            "share menu or Home Screen at any time.",
+            "The icon next to the clock keeps listening",
+            "for connected iPhones, also after a restart.",
+        ] {
+            ui.label(RichText::new(line).color(MUTED).small());
+        }
+        ui.add_space(14.0);
+        let button = egui::Button::new(RichText::new("Turn on").color(Color32::WHITE)).fill(ACCENT);
+        if ui.add_sized([160.0, 34.0], button).clicked() {
+            self.change_direct(|| direct::turn_on().map(|_| ()));
+        }
+        ui.add_space(6.0);
+        if ui.link(RichText::new("Back").small()).clicked() {
+            self.set_mode(Mode::Receive);
         }
     }
 
@@ -362,7 +474,10 @@ impl App {
 
     /// The same for files coming in: the ones picked together on the phone.
     fn receive_stage(&mut self, ui: &mut egui::Ui, files: &[Incoming], phone_left: u64, last: Option<Instant>, speed: f64) {
-        let Some(batch) = files.last().map(|f| &f.batch) else { return };
+        let is_text = |f: &Incoming| f.item.as_ref().is_some_and(|it| it.text.is_some());
+        // A text that comes in between does not hide the files on their way.
+        let current = files.iter().rev().find(|f| f.state == State::Moving).or(files.last());
+        let Some(batch) = current.map(|f| &f.batch) else { return };
         let all = || files.iter().filter(|f| f.batch == *batch);
         let these = || all().filter(|f| f.state != State::Failed);
         let total = these().map(|f| f.size).sum::<u64>() + phone_left;
@@ -373,6 +488,7 @@ impl App {
             (Outcome::Problem, Some(format!("{failed} file(s) could not be saved")))
         } else if finished {
             let title = match these().count() {
+                1 if these().all(is_text) => "Text received".to_string(),
                 1 => "Saved on this PC".to_string(),
                 n => format!("{n} files saved on this PC"),
             };
@@ -547,8 +663,9 @@ impl App {
 
     /// One file: preview, name, progress and a remove button.
     fn file_row(&mut self, ui: &mut egui::Ui, (id, item, state): &FileRow) {
-        let row = self.row_base(ui, (false, *id), Some(item));
+        let row = self.row_base(ui, (List::Sending, *id), Some(item));
         let end = row_end(row);
+        let mut text_end = end;
         // Right end: tick, percent or remove.
         if state.done {
             tick(ui, end);
@@ -565,19 +682,31 @@ impl App {
             if response.on_hover_text("Remove from the list").clicked() {
                 self.shared.remove(*id);
             }
+            if state.making.is_none() && convert::can_shrink(item) {
+                text_end = end.translate(egui::vec2(-32.0, 0.0));
+                if small_button(ui, text_end, ("smaller", *id), icon::SMALLER, "Make this video smaller before sending") {
+                    convert::shrink(&self.shared, *id);
+                }
+            }
         }
 
-        let under = match (&item.link, &item.text) {
-            (Some(_), _) => "Link".to_string(),
-            (_, Some(_)) => "Text".to_string(),
-            _ => human(item.size),
-        };
-        let part = if state.done { 0.0 } else { state.sent as f32 / item.size.max(1) as f32 };
-        row_text(ui, row, &item.name, &under, MUTED, part);
+        let (mut under, mut color) = (about(item), MUTED);
+        let mut part = if state.done { 0.0 } else { state.sent as f32 / item.size.max(1) as f32 };
+        if let Some((_, size)) = &item.was {
+            under = format!("{under} · was {}", human(*size));
+        }
+        if let Some(note) = state.note {
+            (under, color) = (format!("{under} · {note}"), ORANGE);
+        }
+        if let Some(made) = state.making {
+            under = format!("Making it smaller · {}%", (made * 100.0) as u32);
+            part = made.max(0.01);
+        }
+        row_text(ui, row, text_end, &item.name, &under, color, part);
     }
 
     /// The card of a row with the preview in it.
-    fn row_base(&mut self, ui: &mut egui::Ui, key: (bool, usize), item: Option<&Arc<Item>>) -> egui::Rect {
+    fn row_base(&mut self, ui: &mut egui::Ui, key: (List, usize), item: Option<&Arc<Item>>) -> egui::Rect {
         if !self.thumbs.contains_key(&key)
             && let Some(Some(image)) = item.and_then(|it| it.thumb.get())
         {
@@ -610,7 +739,10 @@ impl App {
 
     /// One file from the phone. A click on a saved one shows it in its folder.
     fn incoming_row(&mut self, ui: &mut egui::Ui, id: usize, file: &Incoming) {
-        let row = self.row_base(ui, (true, id), file.item.as_ref());
+        let row = self.row_base(ui, (List::Incoming, id), file.item.as_ref());
+        if let Some(item) = file.item.as_ref().filter(|it| it.text.is_some()) {
+            return self.incoming_text(ui, row, id, item);
+        }
         let end = row_end(row);
         let (under, color, part) = match file.state {
             State::Done => (human(file.size), MUTED, 0.0),
@@ -628,7 +760,7 @@ impl App {
                 ui.painter().text(end.center(), egui::Align2::CENTER_CENTER, icon::CLOSE, theme::icons(10.0), ORANGE);
             }
         }
-        row_text(ui, row, &file.name, &under, color, part);
+        row_text(ui, row, end, &file.name, &under, color, part);
         if let Some(item) = &file.item {
             let response = ui.interact(row, ui.scope_id().with(("saved", id)), egui::Sense::click());
             let label = format!("Show {} in its folder", file.name);
@@ -639,9 +771,57 @@ impl App {
         }
     }
 
+    /// A text or link from the phone: a click copies it, and a link can be opened.
+    fn incoming_text(&mut self, ui: &mut egui::Ui, row: egui::Rect, id: usize, item: &Item) {
+        let end = row_end(row);
+        let response = ui.interact(row, ui.scope_id().with(("text", id)), egui::Sense::click());
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Copy the text"));
+        if response.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Copy").clicked() {
+            ui.ctx().copy_text(item.text.clone().unwrap_or_default());
+            self.copied = Some((id, Instant::now()));
+        }
+        let copied = self.copied.is_some_and(|(i, t)| i == id && t.elapsed() < Duration::from_secs(2));
+        if copied {
+            tick(ui, end);
+        } else {
+            ui.painter().text(end.center(), egui::Align2::CENTER_CENTER, icon::COPY, theme::icons(14.0), ACCENT);
+        }
+        let mut text_end = end;
+        if let Some(link) = &item.link {
+            text_end = end.translate(egui::vec2(-32.0, 0.0));
+            if small_button(ui, text_end, ("open", id), icon::GLOBE, "Open in the browser") {
+                open_link(link);
+            }
+        }
+        let under = if copied { "Copied".to_string() } else { format!("{} · click to copy", about(item)) };
+        row_text(ui, row, text_end, &item.name, &under, MUTED, 0.0);
+    }
+
+    /// A file that was sent before; a click puts it on the list again.
+    fn recent_row(&mut self, ui: &mut egui::Ui, id: usize, item: &Arc<Item>) {
+        let row = self.row_base(ui, (List::Recent, id), Some(item));
+        let end = row_end(row);
+        let response = ui.interact(row, ui.scope_id().with(("recent", id)), egui::Sense::click());
+        let label = format!("Send {} again", item.name);
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &label));
+        let color = if response.hovered() { ACCENT } else { MUTED };
+        ui.painter().text(end.center(), egui::Align2::CENTER_CENTER, icon::ADD, theme::icons(13.0), color);
+        row_text(ui, row, end, &item.name, &about(item), MUTED, 0.0);
+        if response.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Send again").clicked() {
+            // Sent in this window already: that row makes way for a new one.
+            for (id, it, f) in self.shared.live() {
+                if it.path == item.path && f.done {
+                    self.shared.remove(id);
+                }
+            }
+            self.show_recent = false;
+            self.add(vec![item.path.clone()]);
+        }
+    }
+
     /// Why some files will not go through the shortcut.
     fn warning(&self, files: &[FileRow]) -> Option<String> {
-        if matches!(self.mode, Mode::Browser | Mode::Receive) {
+        if matches!(self.mode, Mode::Browser | Mode::Receive | Mode::Pair) {
             return None;
         }
         let big = files.iter().filter(|(_, it, _)| it.photos_format() && it.too_big()).count();
@@ -683,7 +863,11 @@ impl App {
         });
         let right = egui::Rect::from_min_max(egui::pos2(row.right() - 118.0, row.top()), row.max);
         if chip(ui, right, icon::COPY, "Copy link", None).clicked() && self.shared.running() {
-            let url = if self.mode == Mode::Receive { self.receive_url() } else { self.page_url() };
+            let url = match self.mode {
+                Mode::Pair => self.pair_url().unwrap_or_else(|| self.receive_url()),
+                Mode::Receive => self.receive_url(),
+                _ => self.page_url(),
+            };
             ui.ctx().copy_text(url);
         }
 
@@ -702,24 +886,43 @@ impl App {
                     error_box(&format!("Could not change the icon: {e}"));
                 }
                 self.tray_on = tray::enabled();
+                self.direct = direct::address().filter(|_| tray::enabled());
             }
             ui.label(RichText::new("Drag files to it to send them. Starts with Windows.").color(MUTED).small());
+            if ui.checkbox(&mut self.heic_on, "Save HEIC photos as JPG").changed() {
+                if let Err(e) = settings::set(&[(settings::HEIC, if self.heic_on { "on" } else { "off" })]) {
+                    error_box(&format!("Could not save the setting: {e}"));
+                }
+                self.heic_on = settings::on(settings::HEIC);
+            }
+            ui.label(RichText::new("For photos received from the iPhone.").color(MUTED).small());
+            ui.add_space(4.0);
+            if ui.link("Send without a QR…").clicked() {
+                self.show_pairing();
+                ui.close();
+            }
         });
     }
 
     /// "Add files" and "Text", or the folder button when receiving.
     fn add_buttons(&mut self, ui: &mut egui::Ui, frame: &eframe::Frame, hovering: bool) {
         let (row, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 40.0), egui::Sense::hover());
-        if self.mode == Mode::Receive && !hovering {
+        if self.mode.incoming() && !hovering {
             if outlined(ui, row, icon::FOLDER, "Open the From iPhone folder", false) {
                 receive::show_in_explorer(None);
             }
             return;
         }
-        let split = row.right() - 78.0;
-        let files = egui::Rect::from_min_max(row.min, egui::pos2(split - 8.0, row.bottom()));
-        let text = egui::Rect::from_min_max(egui::pos2(split, row.top()), row.max);
-        let label = if hovering { "Drop to add" } else { "Add files or drop them here" };
+        let recent = egui::Rect::from_min_max(egui::pos2(row.right() - 40.0, row.top()), row.max);
+        let text = egui::Rect::from_min_size(egui::pos2(recent.left() - 86.0, row.top()), egui::vec2(78.0, row.height()));
+        let files = egui::Rect::from_min_max(row.min, egui::pos2(text.left() - 8.0, row.bottom()));
+        let label = if hovering { "Drop to add" } else { "Add or drop files" };
+        if recent_button(ui, recent, self.show_recent) {
+            self.show_recent = !self.show_recent;
+            if self.show_recent {
+                self.reload_recent();
+            }
+        }
         if outlined(ui, files, icon::ADD, label, hovering)
             && let Some(picked) = rfd::FileDialog::new().set_title("Add files to send").set_parent(frame).pick_files()
         {
@@ -729,6 +932,61 @@ impl App {
             self.typing = if self.typing.is_some() { None } else { Some(String::new()) };
         }
     }
+
+    fn reload_recent(&mut self) {
+        self.recent = load_recent();
+        self.thumbs.retain(|(list, _), _| *list != List::Recent);
+    }
+}
+
+/// Looks the files up on a thread of its own: one may be on a sleeping disk.
+fn load_recent() -> Recent {
+    let recent = Recent::default();
+    let to = recent.clone();
+    std::thread::spawn(move || {
+        let items: Vec<Arc<Item>> = crate::load_items(history::load()).into_iter().map(Arc::new).collect();
+        *to.lock().unwrap() = Some(items.clone());
+        thumb::load_in_background(items);
+    });
+    recent
+}
+
+fn about(item: &Item) -> String {
+    match (&item.link, &item.text) {
+        (Some(_), _) => "Link".to_string(),
+        (_, Some(_)) => "Text".to_string(),
+        _ => human(item.size),
+    }
+}
+
+/// `link` starts with http:// or https://, see `as_link`.
+fn open_link(link: &str) {
+    use windows::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
+    use windows::core::{HSTRING, w};
+    unsafe { ShellExecuteW(None, w!("open"), &HSTRING::from(link), None, None, SW_SHOWNORMAL) };
+}
+
+/// A round button with only an icon, inside a row.
+fn small_button(ui: &mut egui::Ui, rect: egui::Rect, id: (&str, usize), glyph: &str, label: &str) -> bool {
+    let response = ui.interact(rect, ui.scope_id().with(id), egui::Sense::click());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
+    let hovered = response.hovered();
+    if hovered {
+        ui.painter().circle_filled(rect.center(), 13.0, CARD_HOVER);
+    }
+    let color = if hovered { ACCENT } else { MUTED };
+    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, glyph, theme::icons(13.0), color);
+    response.on_hover_text(label).clicked()
+}
+
+fn recent_button(ui: &mut egui::Ui, rect: egui::Rect, on: bool) -> bool {
+    let response = ui.interact(rect, ui.scope_id().with("recent files"), egui::Sense::click());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Sent lately"));
+    let color = if on || response.hovered() { ACCENT } else { MUTED };
+    let stroke = egui::Stroke::new(1.0, if on || response.hovered() { ACCENT } else { LINE });
+    ui.painter().rect_stroke(rect, 12.0, stroke, egui::StrokeKind::Inside);
+    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, icon::RECENT, theme::icons(14.0), color);
+    response.on_hover_text("Sent lately").clicked()
 }
 
 /// The tab for the list after files were added, the ones from id `checked` on being new.
@@ -776,10 +1034,10 @@ fn percent(ui: &egui::Ui, end: egui::Rect, moved: u64, size: u64) {
 }
 
 /// Name and details, with a thin bar along the bottom while the file is on its way.
-fn row_text(ui: &egui::Ui, row: egui::Rect, name: &str, under: &str, color: Color32, part: f32) {
+fn row_text(ui: &egui::Ui, row: egui::Rect, end: egui::Rect, name: &str, under: &str, color: Color32, part: f32) {
     let text = egui::Rect::from_min_max(
         egui::pos2(row_thumb(row).right() + 12.0, row.top() + 7.0),
-        egui::pos2(row_end(row).left() - 8.0, row.bottom() - 5.0),
+        egui::pos2(end.left() - 8.0, row.bottom() - 5.0),
     );
     file_name(ui, text, name);
     ui.painter().text(
@@ -959,7 +1217,7 @@ fn chip(ui: &mut egui::Ui, rect: egui::Rect, glyph: &str, text: &str, arrow: Opt
     response
 }
 
-fn time_left(secs: f64) -> String {
+pub fn time_left(secs: f64) -> String {
     let s = secs.ceil() as u64;
     match s {
         0..60 => format!("About {} s left", s.max(1)),
@@ -1032,6 +1290,10 @@ impl eframe::App for App {
         }
 
         let files = self.shared.live();
+        // A video that was made smaller comes in from its own thread.
+        if !self.mode.incoming() && files.last().is_some_and(|(id, ..)| *id >= self.checked) {
+            self.show_sending();
+        }
         let (snap, active, sent, last, incoming, phone_left, last_received) = {
             let p = self.shared.progress.lock().unwrap();
             let snap = Snapshot {
@@ -1040,7 +1302,7 @@ impl eframe::App for App {
                 via_shortcut: p.via_shortcut,
                 last_byte: p.last_byte,
             };
-            let sent = if self.mode == Mode::Receive { p.received } else { p.sent };
+            let sent = if self.mode.incoming() { p.received } else { p.sent };
             (snap, p.active, sent, p.last, p.incoming.clone(), p.phone_left, p.last_received)
         };
 
@@ -1049,7 +1311,7 @@ impl eframe::App for App {
         let half_in = incoming.iter().any(|f| f.state == State::Moving);
         let wait = if half_in { COME_BACK } else { GRACE };
         let coming_in = last_received.is_some_and(|t| t.elapsed() < wait);
-        let receiving = self.mode == Mode::Receive || coming_in;
+        let receiving = self.mode.incoming() || coming_in;
         self.shared.receiving.store(receiving, Ordering::Relaxed);
         if let Err(e) = self.shared.set_running(receiving || active > 0 || !snap.files.is_empty()) {
             error_box(&format!("Could not start the local server: {e}"));
@@ -1069,7 +1331,7 @@ impl eframe::App for App {
         }
 
         let speed = self.speed(sent);
-        let moving = if self.mode == Mode::Receive {
+        let moving = if self.mode.incoming() {
             coming_in
         } else {
             let grace = if snap.half_sent() { STOPPED_GRACE } else { GRACE };
@@ -1096,33 +1358,52 @@ impl eframe::App for App {
             let mut inside = ui.new_child(egui::UiBuilder::new().max_rect(stage).layout(centred));
             if self.typing.is_some() {
                 self.text_stage(&mut inside);
-            } else if show_progress && self.mode == Mode::Receive {
+            } else if show_progress && self.mode.incoming() {
                 self.receive_stage(&mut inside, &incoming, phone_left, last_received, speed);
             } else if show_progress {
                 self.progress_stage(&mut inside, &snap, speed);
             } else if snap.files.is_empty() && matches!(self.mode, Mode::Photos | Mode::Browser) {
                 self.empty_stage(&mut inside);
+            } else if self.mode == Mode::Pair && self.direct.is_none() {
+                self.pair_offer(&mut inside);
             } else {
                 self.qr_stage(&mut inside, &snap);
             }
             ui.add_space(14.0);
 
+            let recent = self.recent.lock().unwrap().clone().unwrap_or_default();
+            let show_recent =
+                !self.mode.incoming() && (self.show_recent || (snap.files.is_empty() && !recent.is_empty()));
+
             // "3 files · 250 MB" on the left, the version or an update on the right.
-            let (count, total): (usize, u64) = if self.mode == Mode::Receive {
+            let (count, total): (usize, u64) = if self.mode.incoming() {
                 let saved = || incoming.iter().filter(|f| f.state == State::Done);
                 (saved().count(), saved().map(|f| f.size).sum())
             } else {
                 (snap.files.len(), snap.files.iter().map(|(_, it, _)| it.size).sum())
             };
-            let what = if self.mode != Mode::Receive && snap.files.iter().any(|(_, it, _)| it.text.is_some()) {
+            let texts = if self.mode.incoming() {
+                incoming.iter().any(|f| f.item.as_ref().is_some_and(|it| it.text.is_some()))
+            } else {
+                snap.files.iter().any(|(_, it, _)| it.text.is_some())
+            };
+            let what = if texts {
                 "item"
             } else {
                 "file"
             };
             let count = format!("{count} {what}{}", if count == 1 { "" } else { "s" });
             ui.horizontal(|ui| {
-                ui.label(RichText::new(count).font(theme::bold(13.0)).color(TEXT));
-                ui.label(RichText::new(format!("  {}", human(total))).color(MUTED).small());
+                if show_recent {
+                    ui.label(RichText::new("Sent lately").font(theme::bold(13.0)).color(TEXT));
+                    if !recent.is_empty() && ui.link(RichText::new("Clear").small()).clicked() {
+                        history::clear();
+                        self.reload_recent();
+                    }
+                } else {
+                    ui.label(RichText::new(count).font(theme::bold(13.0)).color(TEXT));
+                    ui.label(RichText::new(format!("  {}", human(total))).color(MUTED).small());
+                }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| update_row(ui, &self.update));
             });
             ui.add_space(8.0);
@@ -1135,7 +1416,14 @@ impl eframe::App for App {
                 ui,
                 |ui| {
                     ui.spacing_mut().item_spacing.y = 6.0;
-                    if self.mode == Mode::Receive {
+                    if show_recent {
+                        if recent.is_empty() {
+                            ui.label(RichText::new("Files you send show up here").color(MUTED).small());
+                        }
+                        for (id, item) in recent.iter().enumerate() {
+                            self.recent_row(ui, id, item);
+                        }
+                    } else if self.mode.incoming() {
                         // The newest on top.
                         for (id, file) in incoming.iter().enumerate().rev() {
                             self.incoming_row(ui, id, file);

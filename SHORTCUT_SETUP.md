@@ -30,3 +30,23 @@ Allow **Local Network** and **Photos** access when iOS asks.
 
 The QR holds `shortcuts://run-shortcut?name=Save%20from%20PC&input=text&text=<server>/list`.
 `/list` returns one download URL per line, for photos and videos only (jpg, png, gif, heic, webp, mp4, mov, m4v), using the same address the phone reached the PC on (home Wi-Fi or Tailscale). Other files: switch the window to **Browser**.
+
+# "Send to PC": the other direction
+
+Sends photos and files to the PC from the share menu, without a QR. Turn on **Receive → Send without a QR next time → Turn on** in the window, then scan the QR it shows. The page has two ways, use one or both:
+
+- **Home Screen:** tap **Open the page**, then Share → **Add to Home Screen**. Any size, and it carries on after a dropped connection.
+- **Share menu:** tap **Copy address and get the shortcut**, open the file and tap **Add Shortcut**. Then tap **⋯** on **Send to PC** in Shortcuts and paste the address into the empty URL field.
+
+The same shortcut, built by hand (Arabic iOS names in brackets):
+
+1. **Shortcuts** → **+** → name it **Send to PC**.
+2. ⓘ → **Show in Share Sheet** (إظهار في صفحة المشاركة), types Images, Media and Files.
+3. **Repeat with Each** (تكرار مع كل عنصر من) over **Shortcut Input** (إدخال الاختصار).
+4. Inside the repeat: **Get Contents of URL** (إحضار المحتويات من) → paste the address on its own; delete any variable already in the field. Method (الطريقة) **POST**, Request Body (طلب النص) **File** (الملف), and for **File** pick **Repeat Item** (تكرار العنصر), not Repeat Index (دالة التكرار).
+5. After **End Repeat**: **Show Notification** (إظهار إشعار).
+6. Try it from Photos: a photo → Share → **Send to PC**. The play button has no photo to send.
+
+Photos may arrive as `From iPhone.jpg` and so on. To keep their own names, use Request Body **Form** instead, with a **File** field named `file` holding **Repeat Item**.
+
+The address belongs to one PC, and the app cannot fill it in: changing a signed shortcut breaks its signature, and iOS only adds signed ones. A shortcut holds each file in memory: send very large videos from the Home Screen page.

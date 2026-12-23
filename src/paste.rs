@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
-use windows::Win32::Foundation::{GENERIC_WRITE, HANDLE, HGLOBAL};
+use windows::Win32::Foundation::{GENERIC_WRITE, HANDLE, HGLOBAL, HWND};
 use windows::Win32::Graphics::Gdi::{HBITMAP, HPALETTE};
 use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, GUID_ContainerFormatPng, GUID_WICPixelFormat24bppBGR, IWICImagingFactory,
@@ -12,9 +12,9 @@ use windows::Win32::Graphics::Imaging::{
 };
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::System::DataExchange::{
-    CloseClipboard, GetClipboardData, OpenClipboard, RegisterClipboardFormatW,
+    CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
 };
-use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
+use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock};
 use windows::Win32::System::Ole::{CF_BITMAP, CF_HDROP, CF_UNICODETEXT};
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_INSERT, VK_MENU, VK_SHIFT, VK_V};
@@ -106,6 +106,28 @@ pub fn read() -> Option<Pasted> {
     None
 }
 
+/// Puts text on the clipboard. `window` becomes its owner, which Windows wants to see.
+pub fn copy(window: HWND, text: &str) -> bool {
+    let units: Vec<u16> = text.replace('\n', "\r\n").encode_utf16().chain([0]).collect();
+    unsafe {
+        if !(0..10).any(|n| {
+            std::thread::sleep(Duration::from_millis(15 * n.min(1)));
+            OpenClipboard(Some(window)).is_ok()
+        }) {
+            return false;
+        }
+        let _open = Open;
+        let Ok(block) = GlobalAlloc(GMEM_MOVEABLE, units.len() * 2) else { return false };
+        let at = GlobalLock(block);
+        if at.is_null() {
+            return false;
+        }
+        std::ptr::copy_nonoverlapping(units.as_ptr(), at.cast(), units.len());
+        let _ = GlobalUnlock(block);
+        EmptyClipboard().is_ok() && SetClipboardData(CF_UNICODETEXT.0.into(), Some(HANDLE(block.0))).is_ok()
+    }
+}
+
 /// The paths in a file drop, from the clipboard or dragged onto a window.
 pub fn dropped_files(drop: HDROP) -> Vec<PathBuf> {
     use std::os::windows::ffi::OsStringExt;
@@ -153,11 +175,11 @@ unsafe fn save_png(bitmap: HBITMAP, path: &Path) -> Result<()> {
     }
 }
 
-fn images_root() -> PathBuf {
+pub fn images_root() -> PathBuf {
     std::env::temp_dir().join("qr-send")
 }
 
-fn images_dir() -> PathBuf {
+pub fn images_dir() -> PathBuf {
     images_root().join(std::process::id().to_string())
 }
 

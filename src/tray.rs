@@ -1,16 +1,20 @@
 //! The optional icon next to the clock. It is a separate process (`qr-send.exe --tray`) made of
-//! plain Win32 calls: no window toolkit, no graphics device, no server. It sleeps until it is
-//! clicked or files are dragged to it, and then starts a normal window.
+//! plain Win32 calls: no window toolkit, no graphics device. It sleeps until it is clicked or
+//! files are dragged to it, and then starts a normal window. Only when sending without a QR is
+//! turned on does it run a server (direct.rs), and says what arrived.
 //!
 //! Windows does not let a tray icon take dropped files itself. So when a drag begins anywhere, a
 //! timer follows the mouse, and near the icon a small card appears over it to drop on.
 
-use crate::paste::dropped_files;
-use std::cell::Cell;
+use crate::paste::{self, dropped_files};
+use crate::{Item, direct, popup, receive};
+use std::cell::{Cell, RefCell};
 use std::io::{Read, Write};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::{Arc, Mutex};
 use windows::Win32::Foundation::{
     COLORREF, ERROR_ALREADY_EXISTS, GetLastError, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
 };
@@ -27,8 +31,8 @@ use windows::Win32::UI::HiDpi::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON};
 use windows::Win32::UI::Shell::{
-    DragAcceptFiles, DragFinish, HDROP, NIF_ICON, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIM_ADD, NIM_DELETE,
-    NIM_SETVERSION, NOTIFYICON_VERSION_4, NOTIFYICONDATAW, NOTIFYICONIDENTIFIER, NIN_SELECT, Shell_NotifyIconGetRect,
+    DragAcceptFiles, DragFinish, HDROP, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIIF_NONE, NIM_ADD, NIM_DELETE,
+    NIM_MODIFY, NIM_SETVERSION, NIN_BALLOONUSERCLICK, NOTIFYICON_VERSION_4, NOTIFYICONDATAW, NOTIFYICONIDENTIFIER, NIN_SELECT, Shell_NotifyIconGetRect,
     Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -44,15 +48,29 @@ use windows::core::{HSTRING, PCWSTR, w};
 use winreg::RegKey;
 use winreg::enums::HKEY_CURRENT_USER;
 
-const CLASS: PCWSTR = w!("qr-send-tray");
+/// A debug build gets its own icon and setting, apart from the installed app's.
+const CLASS: PCWSTR = if cfg!(debug_assertions) { w!("qr-send-tray-debug") } else { w!("qr-send-tray") };
+const MUTEX: PCWSTR = if cfg!(debug_assertions) { w!("Local\\qr-send-tray-debug") } else { w!("Local\\qr-send-tray") };
 const ICON_ID: u32 = 1;
 const WM_ICON: u32 = WM_APP + 1;
+/// The settings of direct.rs changed.
+const WM_RELOAD: u32 = WM_APP + 2;
+/// Something is in `NEWS`; wparam is how many bytes the phone still has to send.
+const WM_ARRIVED: u32 = WM_APP + 3;
+/// Files began to come in: popup.rs wants its timer.
+const WM_MOVING: u32 = WM_APP + 4;
 const FOLLOW: usize = 1;
+/// Tries the port again.
+const RETRY: usize = 2;
+/// Says what arrived, once nothing more follows.
+const TELL: usize = 3;
+/// Draws popup.rs.
+const MOVING: usize = 4;
 /// Size of the drop card at 100% scale.
 const CARD: (i32, i32) = (210, 96);
 
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
-const RUN_VALUE: &str = "qr-send";
+const RUN_VALUE: &str = if cfg!(debug_assertions) { "qr-send-debug" } else { "qr-send" };
 
 // ---------------------------------------------------------------- the setting
 
@@ -71,6 +89,8 @@ pub fn set_enabled(on: bool) -> std::io::Result<()> {
         key.set_value(RUN_VALUE, &format!("\"{}\" --tray", exe.display()))?;
         start()
     } else {
+        // Else it would silently listen again when the icon is turned on some day.
+        let _ = direct::turn_off();
         quit();
         match key.delete_value(RUN_VALUE) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
@@ -89,6 +109,89 @@ pub fn quit() {
     unsafe {
         if let Ok(window) = FindWindowW(CLASS, PCWSTR::null()) {
             let _ = PostMessageW(Some(window), WM_CLOSE, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+/// Asks a running icon to look at the settings of direct.rs again. One that is just starting
+/// reads them by itself.
+pub fn reload() {
+    unsafe {
+        if let Ok(window) = FindWindowW(CLASS, PCWSTR::null()) {
+            let _ = PostMessageW(Some(window), WM_RELOAD, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+// ---------------------------------------------------------------- news from the phone
+
+/// The icon's window, for the server's threads.
+static WINDOW: AtomicIsize = AtomicIsize::new(0);
+static NEWS: Mutex<Vec<Arc<Item>>> = Mutex::new(Vec::new());
+
+/// A file was saved or a text came in; `left` bytes are still to follow.
+pub fn arrived(item: Arc<Item>, left: u64) {
+    NEWS.lock().unwrap().push(item);
+    let window = HWND(WINDOW.load(Ordering::Relaxed) as _);
+    unsafe {
+        let _ = PostMessageW(Some(window), WM_ARRIVED, WPARAM(left.min(1) as usize), LPARAM(0));
+    }
+}
+
+/// Starts the timer of the card that shows files coming in.
+pub fn moving() {
+    let window = HWND(WINDOW.load(Ordering::Relaxed) as _);
+    unsafe {
+        let _ = PostMessageW(Some(window), WM_MOVING, WPARAM(0), LPARAM(0));
+    }
+}
+
+fn tell(window: HWND) {
+    let news = std::mem::take(&mut *NEWS.lock().unwrap());
+    let Some(last) = news.last().cloned() else { return };
+    let files = news.iter().filter(|it| it.text.is_none()).count();
+    let (title, text) = match (&last.text, files) {
+        (Some(_), 0) if last.link.is_some() => ("Link from the iPhone".into(), format!("{}\nClick to copy", last.name)),
+        (Some(_), 0) => ("Text from the iPhone".into(), format!("{}\nClick to copy", last.name)),
+        (_, 1) => ("Saved from the iPhone".into(), news.iter().find(|it| it.text.is_none()).unwrap().name.clone()),
+        (_, n) => (format!("{n} files saved from the iPhone"), "Click to show them".to_string()),
+    };
+    if let Some(text) = news.iter().rev().find(|it| it.text.is_some()) {
+        TRAY.with(|t| *t.last_text.borrow_mut() = Some(text.clone()));
+    }
+    let shown = news.iter().rev().find(|it| it.text.is_none()).cloned().unwrap_or(last);
+    TRAY.with(|t| *t.told.borrow_mut() = Some(shown));
+    let mut data = icon_data(window);
+    data.uFlags = NIF_INFO;
+    data.dwInfoFlags = NIIF_NONE;
+    let fill = |to: &mut [u16], text: &str| {
+        let room = to.len() - 1;
+        for (to, c) in to[..room].iter_mut().zip(text.encode_utf16()) {
+            *to = c;
+        }
+    };
+    fill(&mut data.szInfoTitle, &title);
+    fill(&mut data.szInfo, &text);
+    let _ = unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) };
+}
+
+/// The message was clicked.
+fn show_news(window: HWND) {
+    let Some(item) = TRAY.with(|t| t.told.borrow().clone()) else { return };
+    match &item.text {
+        Some(text) => {
+            paste::copy(window, text);
+        }
+        None => receive::show_in_explorer(Some(&item.path)),
+    }
+}
+
+fn start_server(window: HWND) {
+    unsafe {
+        if direct::apply() {
+            let _ = KillTimer(Some(window), RETRY);
+        } else {
+            SetTimer(Some(window), RETRY, 5000, None);
         }
     }
 }
@@ -136,6 +239,9 @@ struct Tray {
     shown: Cell<bool>,
     /// Timer ticks since the mouse button was let go.
     released: Cell<u32>,
+    /// What the last message was about.
+    told: RefCell<Option<Arc<Item>>>,
+    last_text: RefCell<Option<Arc<Item>>>,
 }
 
 thread_local! {
@@ -179,7 +285,7 @@ fn add_icon(window: HWND) {
 
 pub fn run() {
     unsafe {
-        let _mutex = CreateMutexW(None, false, w!("Local\\qr-send-tray"));
+        let _mutex = CreateMutexW(None, false, MUTEX);
         if GetLastError() == ERROR_ALREADY_EXISTS {
             return;
         }
@@ -211,7 +317,9 @@ pub fn run() {
             t.window.set(window);
             t.taskbar_created.set(RegisterWindowMessageW(w!("TaskbarCreated")));
         });
+        WINDOW.store(window.0 as isize, Ordering::Relaxed);
         add_icon(window);
+        start_server(window);
         // Mouse captures are rare (a click, a drag), so nothing runs while the PC is just used.
         SetWinEventHook(
             EVENT_SYSTEM_CAPTURESTART,
@@ -230,6 +338,7 @@ pub fn run() {
             DispatchMessageW(&msg);
         }
         let _ = Shell_NotifyIconW(NIM_DELETE, &icon_data(window));
+        direct::stop();
     }
 }
 
@@ -348,6 +457,10 @@ fn menu(window: HWND, at: POINT) {
         let Ok(menu) = CreatePopupMenu() else { return };
         let _ = AppendMenuW(menu, MF_STRING, 1, w!("Send to iPhone"));
         let _ = AppendMenuW(menu, MF_STRING, 2, w!("Receive from iPhone"));
+        let text = TRAY.with(|t| t.last_text.borrow().clone());
+        if text.is_some() {
+            let _ = AppendMenuW(menu, MF_STRING, 4, w!("Copy the last text"));
+        }
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         let _ = AppendMenuW(menu, MF_STRING, 3, w!("Turn off this icon"));
         let _ = SetMenuDefaultItem(menu, 1, 0);
@@ -358,6 +471,11 @@ fn menu(window: HWND, at: POINT) {
         match picked.0 {
             1 => open("--open"),
             2 => open("--receive"),
+            4 => {
+                if let Some(text) = text.as_ref().and_then(|it| it.text.as_deref()) {
+                    paste::copy(window, text);
+                }
+            }
             3 => {
                 let _ = set_enabled(false);
             }
@@ -371,6 +489,7 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, wparam: WPARAM, lp
         match msg {
             WM_ICON => match lparam.0 as u32 & 0xFFFF {
                 NIN_SELECT | NIN_KEYSELECT => open("--open"),
+                NIN_BALLOONUSERCLICK => show_news(window),
                 WM_CONTEXTMENU => {
                     let point = POINT { x: wparam.0 as i16 as i32, y: (wparam.0 >> 16) as i16 as i32 };
                     menu(window, point);
@@ -378,6 +497,30 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, wparam: WPARAM, lp
                 _ => {}
             },
             WM_TIMER if wparam.0 == FOLLOW => follow(window),
+            WM_TIMER if wparam.0 == RETRY => start_server(window),
+            WM_TIMER if wparam.0 == TELL => {
+                if popup::busy() {
+                    // The next file is on its way already: say it once, at the end.
+                    SetTimer(Some(window), TELL, 1500, None);
+                    return LRESULT(0);
+                }
+                let _ = KillTimer(Some(window), TELL);
+                popup::make_room();
+                tell(window);
+            }
+            WM_MOVING => {
+                SetTimer(Some(window), MOVING, 150, None);
+            }
+            WM_TIMER if wparam.0 == MOVING => {
+                if !popup::tick() {
+                    let _ = KillTimer(Some(window), MOVING);
+                }
+            }
+            WM_RELOAD => start_server(window),
+            WM_ARRIVED => {
+                // More on the way: wait for it, but not forever.
+                SetTimer(Some(window), TELL, if wparam.0 > 0 { 20_000 } else { 1500 }, None);
+            }
             WM_DROPFILES => {
                 let drop = HDROP(wparam.0 as _);
                 let files = dropped_files(drop);

@@ -1,13 +1,13 @@
 //! Files from the iPhone. The page sends each file in small pieces; they are written straight to
 //! a temporary file in Downloads\From iPhone, which gets its real name once it is complete.
 
-use crate::{Item, Shared, percent_decode, thumb};
+use crate::{Item, Shared, convert, percent_decode, popup, thumb, tray};
 use std::fs::File;
 use std::io;
 use std::os::windows::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 use tiny_http::{Request, Response};
 use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS};
@@ -20,7 +20,7 @@ use windows::core::HSTRING;
 pub const MAX_PIECE: usize = 8 * 1024 * 1024;
 /// Longest saved file name, in UTF-16 units, so the whole path stays well under Windows' 260.
 const MAX_NAME: usize = 120;
-const PART_EXT: &str = "qrsend-part";
+pub const PART_EXT: &str = "qrsend-part";
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum State {
@@ -44,7 +44,8 @@ pub struct Incoming {
     pub state: State,
     file: Option<Arc<File>>,
     part: PathBuf,
-    /// The saved file, for the preview and for showing it in its folder.
+    touched: Instant,
+    /// The saved file, for the preview and for showing it in its folder; or a text.
     pub item: Option<Arc<Item>>,
 }
 
@@ -99,6 +100,16 @@ pub fn upload(mut req: Request, sh: &Arc<Shared>, query: &str) {
                 f.batch.clone_from(&batch);
             }
         }
+        if sh.direct {
+            // That process runs for weeks.
+            p.incoming.retain(|f| {
+                let keep = f.id == id || f.touched.elapsed() < Duration::from_secs(86400);
+                if !keep && f.state != State::Done {
+                    let _ = std::fs::remove_file(&f.part);
+                }
+                keep
+            });
+        }
         match p.incoming.iter_mut().find(|f| f.id == id) {
             // The answer to the last piece got lost on the way: say it again.
             Some(f) if f.state == State::Done => {
@@ -144,6 +155,7 @@ pub fn upload(mut req: Request, sh: &Arc<Shared>, query: &str) {
                         state: State::Moving,
                         file: Some(file.clone()),
                         part,
+                        touched: Instant::now(),
                         item: None,
                     });
                     Some(file)
@@ -181,6 +193,10 @@ pub fn upload(mut req: Request, sh: &Arc<Shared>, query: &str) {
         if let Some(f) = p.incoming.iter_mut().find(|f| f.id == id) {
             let more = at.saturating_sub(f.got);
             f.got += more;
+            f.touched = Instant::now();
+            if sh.direct {
+                popup::piece(&id, &f.name, size, f.got, number("left").unwrap_or(0));
+            }
             p.received += more;
         }
     }
@@ -203,16 +219,24 @@ pub fn upload(mut req: Request, sh: &Arc<Shared>, query: &str) {
     let saved = folder().ok_or(io::ErrorKind::NotFound.into()).and_then(|dir| place(&part, &dir, &name));
     match saved {
         Ok(path) => {
-            let item = Arc::new(Item::file(path.clone(), size));
-            {
+            let path = convert::received(path);
+            let size = std::fs::metadata(&path).map_or(size, |m| m.len());
+            let item = Arc::new(Item::file(path, size));
+            let left = {
                 let mut p = sh.progress.lock().unwrap();
                 if let Some(f) = p.incoming.iter_mut().find(|f| f.id == id) {
                     f.name = item.name.clone();
                     f.state = State::Done;
                     f.item = Some(item.clone());
                 }
+                p.phone_left
+            };
+            if sh.direct {
+                popup::saved(&id);
+                tray::arrived(item, left);
+            } else {
+                thumb::load_in_background(vec![item]);
             }
-            thumb::load_in_background(vec![item]);
             reply(req, 200, "done");
         }
         Err(_) => {
@@ -222,7 +246,7 @@ pub fn upload(mut req: Request, sh: &Arc<Shared>, query: &str) {
     }
 }
 
-fn write_at(file: &File, mut data: &[u8], mut at: u64) -> io::Result<()> {
+pub fn write_at(file: &File, mut data: &[u8], mut at: u64) -> io::Result<()> {
     while !data.is_empty() {
         let n = file.seek_write(data, at)?;
         if n == 0 {
@@ -240,6 +264,37 @@ fn fail(sh: &Shared, id: &str) {
         f.state = State::Failed;
         f.file = None;
         let _ = std::fs::remove_file(&f.part);
+        if sh.direct {
+            popup::failed(id);
+        }
+    }
+}
+
+/// A text or link from the phone. The page sends it again with the same id when no answer came.
+pub fn text(sh: &Shared, id: String, item: Arc<Item>) {
+    let mut p = sh.progress.lock().unwrap();
+    let id = format!("text-{id}");
+    if p.incoming.iter().any(|f| f.id == id) {
+        return;
+    }
+    let now = Instant::now();
+    p.last = Some(now);
+    p.last_received = Some(now);
+    p.incoming.push(Incoming {
+        batch: id.clone(),
+        id,
+        name: item.name.clone(),
+        size: item.size,
+        got: item.size,
+        state: State::Done,
+        file: None,
+        part: PathBuf::new(),
+        touched: now,
+        item: Some(item.clone()),
+    });
+    drop(p);
+    if sh.direct {
+        tray::arrived(item, 0);
     }
 }
 
@@ -252,7 +307,7 @@ pub fn discard_unfinished(sh: &Shared) {
 }
 
 /// A fresh temporary file in the folder, after checking that `size` fits on the disk.
-fn new_part(size: u64) -> Result<(PathBuf, Arc<File>), (u16, &'static str)> {
+pub fn new_part(size: u64) -> Result<(PathBuf, Arc<File>), (u16, &'static str)> {
     static NEXT: AtomicU32 = AtomicU32::new(0);
     let failed = (500, "could not write");
     let dir = folder().ok_or(failed)?;
@@ -289,7 +344,7 @@ fn remove_stale(dir: &Path) {
 
 /// Gives the finished file its name, or "name (2)" and so on when that is taken. The move itself
 /// refuses to replace a file, so nothing is overwritten even if one appears in between.
-fn place(part: &Path, dir: &Path, name: &str) -> io::Result<PathBuf> {
+pub fn place(part: &Path, dir: &Path, name: &str) -> io::Result<PathBuf> {
     let (stem, ext) = split_ext(name);
     for n in 1..100_000 {
         let path = dir.join(if n == 1 { name.to_string() } else { format!("{stem} ({n}){ext}") });
@@ -309,7 +364,7 @@ fn place(part: &Path, dir: &Path, name: &str) -> io::Result<PathBuf> {
 }
 
 /// "photo.jpg" -> ("photo", ".jpg"). An overlong ending is not an extension.
-fn split_ext(name: &str) -> (&str, &str) {
+pub fn split_ext(name: &str) -> (&str, &str) {
     match name.rfind('.') {
         Some(i) if i > 0 && name.len() - i <= 16 => name.split_at(i),
         _ => (name, ""),
@@ -318,7 +373,7 @@ fn split_ext(name: &str) -> (&str, &str) {
 
 /// A plain Windows file name out of whatever the phone sent: no folders, no reserved characters
 /// or device names, nothing invisible that could disguise the extension.
-fn clean_name(raw: &str) -> String {
+pub fn clean_name(raw: &str) -> String {
     let last = raw.rsplit(['/', '\\']).next().unwrap_or("");
     let kept: String = last
         .chars()
@@ -385,6 +440,8 @@ impl Item {
             text: None,
             link: None,
             thumb: OnceLock::new(),
+            was: None,
+            crc: Mutex::new(None),
         }
     }
 }

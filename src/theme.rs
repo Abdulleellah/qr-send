@@ -28,6 +28,8 @@ pub mod icon {
     pub const TEXT: &str = "\u{E8D2}";
     pub const LINK: &str = "\u{E71B}";
     pub const FILE: &str = "\u{E8A5}";
+    pub const RECENT: &str = "\u{E81C}";
+    pub const SMALLER: &str = "\u{E73F}";
     pub const CHEVRON: &str = "\u{E70D}";
 }
 
